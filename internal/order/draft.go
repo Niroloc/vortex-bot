@@ -1,0 +1,263 @@
+// Package order — черновик заказа: состояние, правка и текст карточки. Без Telegram и БД.
+package order
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+
+	"github.com/Niroloc/vortex-bot/internal/store"
+)
+
+// Deliveries — способы доставки в порядке показа (значения enum delivery_method).
+var Deliveries = []struct{ Code, Label string }{
+	{"yandex", "Яндекс"},
+	{"pickup", "Самовывоз"},
+	{"ozon", "Озон"},
+	{"wb", "ВБ"},
+}
+
+func DeliveryLabel(code string) string {
+	for _, d := range Deliveries {
+		if d.Code == code {
+			return d.Label
+		}
+	}
+	return code
+}
+
+type Item struct {
+	Lot store.Lot
+	Qty int
+}
+
+type Draft struct {
+	CustomerID      int
+	CustomerName    string
+	NewCustomerName string // клиент будет создан при сохранении
+	Items           []Item
+	Amount          *int64 // сумма заказа целиком; nil — ещё не указана
+	Delivery        string
+	Paid            bool
+
+	Pending     *store.Lot // лот выбран, ждём количество
+	AwaitAmount bool       // ждём сумму заказа
+	Notice      string     // подсказка или ошибка последнего действия
+}
+
+func NewDraft() *Draft {
+	return &Draft{Delivery: Deliveries[0].Code}
+}
+
+func (d *Draft) SetCustomer(c store.Customer) {
+	d.CustomerID, d.CustomerName, d.NewCustomerName = c.ID, c.Name, ""
+}
+
+func (d *Draft) SetNewCustomer(name string) {
+	d.CustomerID, d.CustomerName, d.NewCustomerName = 0, "", strings.TrimSpace(name)
+}
+
+func (d *Draft) SetRetail() {
+	d.CustomerID, d.CustomerName, d.NewCustomerName = 0, "", ""
+}
+
+// Select выбирает лот, для которого следующим сообщением придёт количество.
+func (d *Draft) Select(l store.Lot) {
+	d.Pending, d.AwaitAmount = &l, false
+}
+
+func (d *Draft) AskAmount() {
+	d.Pending, d.AwaitAmount = nil, true
+}
+
+func (d *Draft) CancelInput() {
+	d.Pending, d.AwaitAmount = nil, false
+}
+
+// WaitsInput — следующее текстовое сообщение предназначено черновику.
+func (d *Draft) WaitsInput() bool {
+	return d.Pending != nil || d.AwaitAmount
+}
+
+// Input применяет текстовый ввод: количество для выбранного лота или сумму заказа.
+func (d *Draft) Input(text string) error {
+	switch {
+	case d.Pending != nil:
+		return d.addPending(text)
+	case d.AwaitAmount:
+		amount, err := ParseAmount(text)
+		if err != nil {
+			return err
+		}
+		d.Amount, d.AwaitAmount = &amount, false
+		return nil
+	}
+	return errors.New("сначала выберите позицию или сумму")
+}
+
+func (d *Draft) addPending(text string) error {
+	qty, err := strconv.Atoi(strings.TrimSpace(text))
+	if err != nil || qty <= 0 {
+		return fmt.Errorf("количество «%s» — не целое положительное число", strings.TrimSpace(text))
+	}
+	i := d.itemIndex(d.Pending.ID)
+	inDraft := 0
+	if i >= 0 {
+		inDraft = d.Items[i].Qty
+	}
+	if left := d.Pending.QtyLeft - inDraft; qty > left {
+		return fmt.Errorf("в наличии только %d", left)
+	}
+	if i >= 0 {
+		d.Items[i].Qty += qty // тот же лот повторно — увеличиваем строку
+	} else {
+		d.Items = append(d.Items, Item{Lot: *d.Pending, Qty: qty})
+	}
+	d.Pending = nil
+	return nil
+}
+
+func (d *Draft) itemIndex(lotID int) int {
+	for i, it := range d.Items {
+		if it.Lot.ID == lotID {
+			return i
+		}
+	}
+	return -1
+}
+
+func (d *Draft) RemoveItem(i int) {
+	if i >= 0 && i < len(d.Items) {
+		d.Items = append(d.Items[:i], d.Items[i+1:]...)
+	}
+}
+
+func (d *Draft) Cost() (cost float64) {
+	for _, it := range d.Items {
+		cost += float64(it.Qty) * it.Lot.UnitCost
+	}
+	return cost
+}
+
+// Validate — можно ли сохранять.
+func (d *Draft) Validate() error {
+	if len(d.Items) == 0 {
+		return errors.New("добавьте хотя бы одну позицию")
+	}
+	if d.Amount == nil {
+		return errors.New("укажите сумму заказа (0 — подарок)")
+	}
+	return nil
+}
+
+func (d *Draft) ToNewOrder() store.NewOrder {
+	o := store.NewOrder{
+		CustomerID:      d.CustomerID,
+		NewCustomerName: d.NewCustomerName,
+		Delivery:        d.Delivery,
+		Paid:            d.Paid,
+	}
+	if d.Amount != nil {
+		o.Amount = *d.Amount
+	}
+	for _, it := range d.Items {
+		o.Items = append(o.Items, store.NewItem{LotID: it.Lot.ID, Qty: it.Qty})
+	}
+	return o
+}
+
+// ParseAmount разбирает сумму в рублях: «5600», «5 600».
+func ParseAmount(s string) (int64, error) {
+	amount, err := strconv.ParseInt(strings.Join(strings.Fields(s), ""), 10, 64)
+	if err != nil || amount < 0 {
+		return 0, fmt.Errorf("сумма «%s» — не целое число рублей", strings.TrimSpace(s))
+	}
+	return amount, nil
+}
+
+// Rub форматирует сумму: 12345.6 → «12 346 ₽».
+func Rub(v float64) string {
+	s := strconv.FormatInt(int64(math.Round(v)), 10)
+	neg := strings.HasPrefix(s, "-")
+	s = strings.TrimPrefix(s, "-")
+	for i := len(s) - 3; i > 0; i -= 3 {
+		s = s[:i] + " " + s[i:]
+	}
+	if neg {
+		s = "-" + s
+	}
+	return s + " ₽"
+}
+
+func (d *Draft) customerLine() string {
+	switch {
+	case d.CustomerName != "":
+		return d.CustomerName
+	case d.NewCustomerName != "":
+		return d.NewCustomerName + " (новый)"
+	default:
+		return "— (розница)"
+	}
+}
+
+func (it Item) Line() string {
+	return fmt.Sprintf("%s · %s × %d", it.Lot.Product, it.Lot.Batch, it.Qty)
+}
+
+// Text — текст карточки заказа.
+func (d *Draft) Text(title string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s\n\nКлиент: %s\n", title, d.customerLine())
+	if len(d.Items) == 0 {
+		b.WriteString("Позиции: пока нет\n")
+	}
+	qty := 0
+	for i, it := range d.Items {
+		fmt.Fprintf(&b, "%d. %s\n", i+1, it.Line())
+		qty += it.Qty
+	}
+	paid := "не оплачен"
+	if d.Paid {
+		paid = "оплачен"
+	}
+	fmt.Fprintf(&b, "Доставка: %s\nОплата: %s\n", DeliveryLabel(d.Delivery), paid)
+
+	b.WriteString("\n")
+	if qty > 0 {
+		fmt.Fprintf(&b, "Дисков: %d · ", qty)
+	}
+	if d.Amount == nil {
+		b.WriteString("Сумма: не указана\n")
+	} else {
+		fmt.Fprintf(&b, "Сумма: %s", Rub(float64(*d.Amount)))
+		if *d.Amount == 0 {
+			b.WriteString(" (подарок)")
+		}
+		b.WriteString("\n")
+	}
+	if len(d.Items) > 0 {
+		cost := d.Cost()
+		fmt.Fprintf(&b, "Себестоимость ≈ %s", Rub(cost))
+		if d.Amount != nil {
+			fmt.Fprintf(&b, " · маржа ≈ %s", Rub(float64(*d.Amount)-cost))
+		}
+		b.WriteString("\n")
+	}
+
+	switch {
+	case d.Pending != nil:
+		left := d.Pending.QtyLeft
+		if i := d.itemIndex(d.Pending.ID); i >= 0 {
+			left -= d.Items[i].Qty
+		}
+		fmt.Fprintf(&b, "\n✏️ %s · %s (в наличии %d): отправьте количество\n", d.Pending.Product, d.Pending.Batch, left)
+	case d.AwaitAmount:
+		b.WriteString("\n✏️ Отправьте сумму заказа целиком, например «5600»; 0 — подарок\n")
+	}
+	if d.Notice != "" {
+		fmt.Fprintf(&b, "\n%s\n", d.Notice)
+	}
+	return b.String()
+}

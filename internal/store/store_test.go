@@ -1,0 +1,465 @@
+package store_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Niroloc/vortex-bot/internal/chart"
+	"github.com/Niroloc/vortex-bot/internal/db"
+	"github.com/Niroloc/vortex-bot/internal/report"
+	"github.com/Niroloc/vortex-bot/internal/store"
+	"github.com/Niroloc/vortex-bot/migrations"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Интеграционный тест. Пересоздаёт схему public, поэтому требует отдельную базу с «test» в имени:
+// VORTEX_TEST_DATABASE_URL=postgresql://postgres:x@127.0.0.1:55433/vortex_test go test ./...
+func testStore(t *testing.T) (*store.Store, *pgxpool.Pool) {
+	url := os.Getenv("VORTEX_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("VORTEX_TEST_DATABASE_URL is not set")
+	}
+	ctx := context.Background()
+	pool, err := db.Connect(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	var name string
+	if err := pool.QueryRow(ctx, `SELECT current_database()`).Scan(&name); err != nil || !strings.Contains(name, "test") {
+		t.Fatalf("refusing to wipe database %q: name must contain \"test\"", name)
+	}
+	if _, err := pool.Exec(ctx, `DROP SCHEMA public CASCADE; CREATE SCHEMA public`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(ctx, pool, migrations.FS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO products (name) VALUES ('INTRO RED'), ('INTRO BLUE');
+		INSERT INTO batches (name, cost) VALUES ('INTRO', 1000), ('ICE CREAM', 300);
+		INSERT INTO lots (batch_id, product_id, qty_produced) VALUES (1, 1, 6), (1, 2, 4), (2, 1, 3);
+		INSERT INTO customers (name) VALUES ('Анна Бокова'), ('Мария Анисимова'), ('Ирина 100%');
+		INSERT INTO orders (number, customer_id, ordered_on, status, delivery_method, amount)
+			VALUES (5, 2, '2026-10-20', 'shipped', 'yandex', 1600);
+		INSERT INTO order_items (order_id, lot_id, qty) VALUES (1, 1, 2);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	return store.New(pool), pool
+}
+
+func names(cs []store.Customer) string {
+	var s []string
+	for _, c := range cs {
+		s = append(s, c.Name)
+	}
+	return strings.Join(s, ",")
+}
+
+func TestSearchCustomers(t *testing.T) {
+	st, _ := testStore(t)
+	ctx := context.Background()
+	for q, want := range map[string]string{
+		"":     "Мария Анисимова,Анна Бокова,Ирина 100%", // сначала с недавними заказами
+		"ан":   "Мария Анисимова,Анна Бокова",            // начало любого слова, без учёта регистра
+		"бок":  "Анна Бокова",
+		"нна":  "", // не с начала слова
+		"100%": "Ирина 100%",
+		"%":    "", // спецсимволы LIKE экранированы
+	} {
+		cs, err := st.SearchCustomers(ctx, q, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := names(cs); got != want {
+			t.Errorf("SearchCustomers(%q) = %q, want %q", q, got, want)
+		}
+	}
+}
+
+func TestSearchLots(t *testing.T) {
+	st, _ := testStore(t)
+	lots, err := st.SearchLots(context.Background(), "red", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// FIFO: сначала лот первой партии; себестоимость 1000/10 и 300/3
+	if len(lots) != 2 || lots[0].Batch != "INTRO" || lots[0].QtyLeft != 4 || lots[0].UnitCost != 100 || lots[1].QtyLeft != 3 {
+		t.Errorf("SearchLots = %+v", lots)
+	}
+}
+
+func TestCreateOrder(t *testing.T) {
+	st, pool := testStore(t)
+	ctx := context.Background()
+	day := time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC)
+
+	n, err := st.CreateOrder(ctx, store.NewOrder{
+		NewCustomerName: "Новая Клиентка", OrderedOn: day, Delivery: "ozon", Paid: true, Amount: 3200,
+		Items: []store.NewItem{{LotID: 1, Qty: 3}, {LotID: 2, Qty: 1}},
+	})
+	if err != nil || n != 6 {
+		t.Fatalf("CreateOrder = %d, %v; want number 6", n, err)
+	}
+	var status, customer string
+	var paid, profit float64
+	var qty int
+	if err := pool.QueryRow(ctx, `SELECT status, customer, paid::float8, qty::int, profit::float8 FROM v_order_totals WHERE number = 6`).
+		Scan(&status, &customer, &paid, &qty, &profit); err != nil {
+		t.Fatal(err)
+	}
+	// себестоимость лотов партии INTRO: 1000 / 10 = 100 за диск
+	if status != "assembling" || customer != "Новая Клиентка" || paid != 3200 || qty != 4 || profit != 2800 {
+		t.Errorf("order 6: %s %s paid=%v qty=%d profit=%v", status, customer, paid, qty, profit)
+	}
+
+	// Розница без оплаты: без клиента, ждёт оплаты, платежа нет
+	n, err = st.CreateOrder(ctx, store.NewOrder{OrderedOn: day, Delivery: "pickup", Amount: 500,
+		Items: []store.NewItem{{LotID: 3, Qty: 1}}})
+	if err != nil || n != 7 {
+		t.Fatalf("retail CreateOrder = %d, %v", n, err)
+	}
+	var customerID *int
+	var payments int
+	if err := pool.QueryRow(ctx, `SELECT customer_id, status, (SELECT count(*) FROM payments p WHERE p.order_id = o.id)::int
+		FROM orders o WHERE number = 7`).Scan(&customerID, &status, &payments); err != nil {
+		t.Fatal(err)
+	}
+	if customerID != nil || status != "awaiting_payment" || payments != 0 {
+		t.Errorf("retail order: %v %s %d", customerID, status, payments)
+	}
+
+	// Остаток лота 1 теперь 1: две строки по одному лоту суммируются, заказ целиком откатывается
+	_, err = st.CreateOrder(ctx, store.NewOrder{OrderedOn: day, Delivery: "pickup", NewCustomerName: "Откат",
+		Items: []store.NewItem{{LotID: 1, Qty: 1}, {LotID: 1, Qty: 1}}})
+	var noStock *store.ErrNoStock
+	if !errors.As(err, &noStock) || noStock.Want != 2 || noStock.Lot.QtyLeft != 1 {
+		t.Fatalf("expected ErrNoStock, got %v", err)
+	}
+	var rolledBack int
+	if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM customers WHERE name = 'Откат'`).Scan(&rolledBack); err != nil || rolledBack != 0 {
+		t.Errorf("customer from failed order must be rolled back: %d %v", rolledBack, err)
+	}
+}
+
+func TestOrderLifecycle(t *testing.T) {
+	st, _ := testStore(t)
+	ctx := context.Background()
+	day := time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC)
+	n, err := st.CreateOrder(ctx, store.NewOrder{CustomerID: 1, OrderedOn: day, Delivery: "yandex", Amount: 2000,
+		Items: []store.NewItem{{LotID: 2, Qty: 2}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found, err := st.SearchOrders(ctx, strconv.Itoa(n), 5)
+	if err != nil || len(found) != 1 || found[0].Status != "awaiting_payment" {
+		t.Fatalf("SearchOrders by number: %+v %v", found, err)
+	}
+	id := found[0].ID
+	if byName, _ := st.SearchOrders(ctx, "бок", 5); len(byName) != 1 || byName[0].ID != id {
+		t.Errorf("SearchOrders by name: %+v", byName)
+	}
+
+	open, _ := st.OpenOrders(ctx, []string{"awaiting_payment", "assembling"}, 10)
+	if len(open) != 1 || open[0].ID != id {
+		t.Errorf("OpenOrders: %+v (shipped seed order must be excluded)", open)
+	}
+
+	if err := st.MarkPaid(ctx, id, day); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkPaid(ctx, id, day); !errors.Is(err, store.ErrNothingToPay) {
+		t.Errorf("second MarkPaid = %v", err)
+	}
+	if err := st.SetTrack(ctx, id, "  YA123 "); err != nil {
+		t.Fatal(err)
+	}
+	o, err := st.Order(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.Status != "assembling" || o.Paid != 2000 || o.Track == nil || *o.Track != "YA123" ||
+		len(o.Items) != 1 || o.Items[0].Product != "INTRO BLUE" || o.Cost != 200 {
+		t.Errorf("after paid+track: %+v %+v", o.OrderSummary, o.Items)
+	}
+	if err := st.SetTrack(ctx, id, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetStatus(ctx, id, "cancelled"); err != nil {
+		t.Fatal(err)
+	}
+	if o, _ = st.Order(ctx, id); o.Track != nil || o.Status != "cancelled" {
+		t.Errorf("after clear+cancel: %+v", o.OrderSummary)
+	}
+	lot, _ := st.Lot(ctx, 2)
+	if lot.QtyLeft != 4 {
+		t.Errorf("cancelled order must return stock, left %d", lot.QtyLeft)
+	}
+}
+
+// Все отчёты собираются на реальной схеме: ловит опечатки в SQL отчётов.
+func TestReportsBuild(t *testing.T) {
+	st, _ := testStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC)
+	for _, r := range report.All {
+		for _, p := range report.Periods(now) {
+			if _, err := report.Build(ctx, st, r, p); err != nil {
+				t.Errorf("%s / %s: %v", r.Title, p.Title, err)
+			}
+			if !r.Periodic {
+				break
+			}
+		}
+	}
+}
+
+// Все графики строятся на реальной схеме.
+func TestChartsRender(t *testing.T) {
+	st, _ := testStore(t)
+	ctx := context.Background()
+	day := time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC)
+	if _, err := st.CreateOrder(ctx, store.NewOrder{CustomerID: 1, OrderedOn: day, Delivery: "pickup", Paid: true, Amount: 900,
+		Items: []store.NewItem{{LotID: 2, Qty: 1}}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range chart.All {
+		for _, p := range report.Periods(time.Now()) {
+			png, _, err := chart.Render(ctx, st, c, p)
+			if err != nil && !errors.Is(err, chart.ErrNoData) {
+				t.Errorf("%s / %s: %v", c.Title, p.Title, err)
+			}
+			if err == nil && len(png) < 1000 {
+				t.Errorf("%s / %s: png too small", c.Title, p.Title)
+			}
+		}
+	}
+}
+
+// Прибыль по дням: заказ учитывается в день полной оплаты.
+func TestProfitDaily(t *testing.T) {
+	st, pool := testStore(t)
+	ctx := context.Background()
+	d1 := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	n, err := st.CreateOrder(ctx, store.NewOrder{CustomerID: 1, OrderedOn: d1, Delivery: "pickup", Amount: 1000,
+		Items: []store.NewItem{{LotID: 2, Qty: 1}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id int
+	if err := pool.QueryRow(ctx, `SELECT id FROM orders WHERE number = $1`, n).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	profitOn := func(day string) (v float64) {
+		_ = pool.QueryRow(ctx, `SELECT COALESCE(sum(profit), 0)::float8 FROM v_profit_daily WHERE day = $1`, day).Scan(&v)
+		return v
+	}
+	if v := profitOn("2026-11-01"); v != 0 {
+		t.Errorf("unpaid order must not count, got %v", v)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO payments (order_id, paid_on, amount) VALUES ($1, '2026-11-02', 400)`, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkPaid(ctx, id, time.Date(2026, 11, 5, 0, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	// себестоимость INTRO BLUE — 100
+	if v2, v5 := profitOn("2026-11-02"), profitOn("2026-11-05"); v2 != 0 || v5 != 900 {
+		t.Errorf("partial payment must not count, full payment day must: 02.11=%v 05.11=%v", v2, v5)
+	}
+}
+
+func TestBatches(t *testing.T) {
+	st, pool := testStore(t)
+	ctx := context.Background()
+	day := time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC)
+	if _, err := st.CreateBatch(ctx, " INTRO ", "1", day); !errors.Is(err, store.ErrDuplicate) {
+		t.Errorf("duplicate batch name: %v", err)
+	}
+	id, err := st.CreateBatch(ctx, "SPRING", "1000", day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddLot(ctx, id, 0, "SPRING GREEN", 6); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddLot(ctx, id, 1, "", 4); err != nil { // INTRO RED
+		t.Fatal(err)
+	}
+	if err := st.AddLot(ctx, id, 1, "", 1); err == nil {
+		t.Error("same product twice in a batch must fail")
+	}
+	if err := st.AddLot(ctx, id, 0, "INTRO BLUE", 1); !errors.Is(err, store.ErrDuplicate) {
+		t.Errorf("new product with existing name: %v", err)
+	}
+	b, err := st.Batch(ctx, id)
+	if err != nil || len(b.Lots) != 2 || b.QtyProduced != 10 || b.Cost != 1000 {
+		t.Fatalf("Batch: %+v %v", b, err)
+	}
+	var green, red int
+	for _, l := range b.Lots {
+		if l.Product == "SPRING GREEN" {
+			green = l.ID
+		} else {
+			red = l.ID
+		}
+	}
+	if _, err := st.CreateOrder(ctx, store.NewOrder{OrderedOn: day, Delivery: "pickup", Amount: 500,
+		Items: []store.NewItem{{LotID: green, Qty: 3}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetLotQty(ctx, green, 2); err == nil {
+		t.Error("qty below sold must fail")
+	}
+	if err := st.SetLotQty(ctx, green, 0); err == nil {
+		t.Error("deleting a lot with sales must fail")
+	}
+	if err := st.SetLotQty(ctx, red, 0); err != nil {
+		t.Errorf("deleting a clean lot: %v", err)
+	}
+	if err := st.SetBatchCost(ctx, id, "1200.50"); err != nil {
+		t.Fatal(err)
+	}
+	l, _ := st.Lot(ctx, green)
+	if l.QtyLeft != 3 || l.UnitCost < 200.08 || l.UnitCost > 200.09 { // 1200.50 / 6
+		t.Errorf("after cost change and lot delete: %+v", l)
+	}
+	if err := st.SetBatchName(ctx, id, "ICE CREAM"); !errors.Is(err, store.ErrDuplicate) {
+		t.Errorf("rename to existing: %v", err)
+	}
+	list, _ := st.Batches(ctx)
+	if len(list) != 3 || list[0].Name != "SPRING" || list[0].QtyLeft != 3 {
+		t.Errorf("Batches: %+v", list)
+	}
+	var unalloc float64
+	_ = pool.QueryRow(ctx, `SELECT unallocated::float8 FROM v_unallocated_production`).Scan(&unalloc)
+	if v, err := st.UnallocatedProduction(ctx); err != nil || v != unalloc || v != -2500.5 {
+		t.Errorf("UnallocatedProduction = %v, %v (no production cash in seed, batches 1000+300+1200.50)", v, err)
+	}
+}
+
+func TestCashTx(t *testing.T) {
+	st, pool := testStore(t)
+	ctx := context.Background()
+	day := time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC)
+	opex, err := st.CreateCashTx(ctx, store.NewCashTx{On: day, Direction: "out", Activity: "operating",
+		Amount: "6000.50", Comment: " тильда "})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateCashTx(ctx, store.NewCashTx{On: day, Direction: "out", Activity: "production",
+		Amount: "11875"}); err != nil {
+		t.Fatal(err)
+	}
+	var pnlOpex, unalloc float64
+	_ = pool.QueryRow(ctx, `SELECT opex::float8 FROM v_pnl_monthly WHERE month = '2026-11-01'`).Scan(&pnlOpex)
+	_ = pool.QueryRow(ctx, `SELECT unallocated::float8 FROM v_unallocated_production`).Scan(&unalloc)
+	if pnlOpex != 6000.5 || unalloc != 11875-1300 {
+		t.Errorf("operating must reach ОПиУ, production only unallocated: opex=%v unalloc=%v", pnlOpex, unalloc)
+	}
+	recent, _ := st.RecentCashTx(ctx, 10)
+	if len(recent) != 2 || recent[1].ID != opex || recent[1].Comment != "тильда" || recent[1].Amount != 6000.5 {
+		t.Errorf("RecentCashTx: %+v", recent)
+	}
+	if err := st.DeleteCashTx(ctx, opex); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CashTxByID(ctx, opex); err == nil {
+		t.Error("deleted tx must be gone")
+	}
+}
+
+func TestSetCashActivity(t *testing.T) {
+	st, _ := testStore(t)
+	ctx := context.Background()
+	id, err := st.CreateCashTx(ctx, store.NewCashTx{On: time.Date(2026, 10, 30, 0, 0, 0, 0, time.UTC),
+		Direction: "out", Activity: "operating", Amount: "3614", Comment: "пресс для тиснения"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetCashActivity(ctx, id, "investing"); err != nil {
+		t.Fatal(err)
+	}
+	if tx, _ := st.CashTxByID(ctx, id); tx.Activity != "investing" {
+		t.Errorf("activity = %s", tx.Activity)
+	}
+}
+
+func TestCashTxPage(t *testing.T) {
+	st, _ := testStore(t)
+	ctx := context.Background()
+	for i := 1; i <= 7; i++ {
+		if _, err := st.CreateCashTx(ctx, store.NewCashTx{On: time.Date(2026, 11, i, 0, 0, 0, 0, time.UTC),
+			Direction: "out", Activity: "operating", Amount: strconv.Itoa(i * 100), Comment: "т" + strconv.Itoa(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p1, total, err := st.CashTxPage(ctx, 0, 3)
+	if err != nil || total != 7 || len(p1) != 3 || p1[0].Comment != "т7" {
+		t.Fatalf("page 1: %+v total=%d %v", p1, total, err)
+	}
+	p3, total, _ := st.CashTxPage(ctx, 6, 3)
+	if total != 7 || len(p3) != 1 || p3[0].Comment != "т1" {
+		t.Errorf("last page: %+v total=%d", p3, total)
+	}
+	if p, total, _ := st.CashTxPage(ctx, 30, 3); len(p) != 0 || total != 7 {
+		t.Errorf("past the end: %+v total=%d", p, total)
+	}
+}
+
+func TestCustomers(t *testing.T) {
+	st, _ := testStore(t)
+	ctx := context.Background()
+	cs, total, err := st.CustomerPage(ctx, 0, 2)
+	if err != nil || total != 3 || len(cs) != 2 {
+		t.Fatalf("page: %v %d %d", err, total, len(cs))
+	}
+	if cs[0].Name != "Мария Анисимова" || cs[0].Orders != 1 || cs[0].Spent != 1600 {
+		t.Fatalf("first must be the one with orders: %+v", cs[0])
+	}
+	if cs, total, err = st.CustomerPage(ctx, 30, 2); err != nil || total != 3 || len(cs) != 0 {
+		t.Fatalf("past end: %v %d %d", err, total, len(cs))
+	}
+	id, err := st.CreateCustomer(ctx, " Ольга Петрова ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dup *store.ErrCustomerExists
+	if _, err := st.CreateCustomer(ctx, "ольга петрова"); !errors.As(err, &dup) || dup.ID != id {
+		t.Fatalf("duplicate: %v", err)
+	}
+	if err := st.SetCustomerField(ctx, id, "name", "Анна Бокова"); !errors.As(err, &dup) {
+		t.Fatalf("rename to existing: %v", err)
+	}
+	if err := st.SetCustomerField(ctx, id, "name", " "); !errors.Is(err, store.ErrEmptyName) {
+		t.Fatalf("empty name: %v", err)
+	}
+	if err := st.SetCustomerField(ctx, id, "id", "1"); err == nil {
+		t.Fatal("unknown field must fail")
+	}
+	for f, v := range map[string]string{"phone": "+79990001122", "vk": "vk.com/olga", "tg": "olga", "note": "бордер"} {
+		if err := st.SetCustomerField(ctx, id, f, v); err != nil {
+			t.Fatal(f, err)
+		}
+	}
+	c, err := st.CustomerInfo(ctx, id)
+	if err != nil || c.Phone != "+79990001122" || c.VK != "vk.com/olga" || c.TG != "olga" || c.Note != "бордер" || c.Orders != 0 {
+		t.Fatalf("info: %v %+v", err, c)
+	}
+	if err := st.SetCustomerField(ctx, id, "note", ""); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ = st.CustomerInfo(ctx, id); c.Note != "" {
+		t.Fatalf("note not cleared: %q", c.Note)
+	}
+	orders, err := st.CustomerOrders(ctx, 2, 10)
+	if err != nil || len(orders) != 1 || *orders[0].Number != 5 {
+		t.Fatalf("orders: %v %+v", err, orders)
+	}
+}
