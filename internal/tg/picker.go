@@ -21,6 +21,7 @@ const (
 	pickCommand      = "/pick "
 	pickCustomer     = "клиент"
 	pickCustomerCard = "клиенты"
+	pickStockLot     = "лот"
 	pickLot          = "диск"
 	pickOrder        = "заказ"
 	pickProduct      = "товар"

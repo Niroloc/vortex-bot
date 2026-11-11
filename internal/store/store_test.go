@@ -463,3 +463,62 @@ func TestCustomers(t *testing.T) {
 		t.Fatalf("orders: %v %+v", err, orders)
 	}
 }
+
+func TestStockAdjustments(t *testing.T) {
+	st, pool := testStore(t)
+	ctx := context.Background()
+	day := time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC)
+	left := func(lot int) int {
+		l, err := st.Lot(ctx, lot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l.QtyLeft
+	}
+	// лот 1: выпущено 6, в заказе 2 → остаток 4
+	var noStock *store.ErrNoStock
+	if err := st.WriteOff(ctx, 1, day, 5, "брак"); !errors.As(err, &noStock) {
+		t.Fatalf("writeoff over stock: %v", err)
+	}
+	if err := st.WriteOff(ctx, 1, day, 0, ""); !errors.Is(err, store.ErrBadQty) {
+		t.Fatalf("zero writeoff: %v", err)
+	}
+	if err := st.WriteOff(ctx, 1, day, 1, "брак"); err != nil || left(1) != 3 {
+		t.Fatalf("writeoff: %v, left %d", err, left(1))
+	}
+	if _, err := st.Inventory(ctx, 1, day, 3, ""); !errors.Is(err, store.ErrNoDifference) {
+		t.Fatalf("no difference: %v", err)
+	}
+	if d, err := st.Inventory(ctx, 1, day, 5, "нашлись"); err != nil || d != 2 || left(1) != 5 {
+		t.Fatalf("inventory +: %v %d left %d", err, d, left(1))
+	}
+	as, total, err := st.AdjustmentPage(ctx, 0, 10)
+	if err != nil || total != 2 || as[0].Qty != 2 || as[0].Reason != "inventory" || as[1].Qty != -1 || as[1].Note != "брак" {
+		t.Fatalf("page: %v %d %+v", err, total, as)
+	}
+	// найденные диски продали — удалить оприходование нельзя
+	if _, err := st.CreateOrder(ctx, store.NewOrder{OrderedOn: day, Delivery: "pickup", Amount: 3000,
+		Items: []store.NewItem{{LotID: 1, Qty: 4}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteAdjustment(ctx, as[0].ID); !errors.As(err, &noStock) {
+		t.Fatalf("delete must be blocked: %v", err)
+	}
+	if err := st.DeleteAdjustment(ctx, as[1].ID); err != nil || left(1) != 2 {
+		t.Fatalf("delete writeoff: %v, left %d", err, left(1))
+	}
+	// лот с нулевым остатком находится для инвентаризации
+	if _, err := st.Inventory(ctx, 3, day, 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	lots, err := st.SearchAllLots(ctx, "ICE", 10)
+	if err != nil || len(lots) != 1 || lots[0].QtyLeft != 0 {
+		t.Fatalf("all lots: %v %+v", err, lots)
+	}
+	// корректировки — в прибыли по дням по себестоимости: +2 × 100 по лоту 1, −3 × 100 по лоту 3
+	var profit float64
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(sum(profit), 0)::float8 FROM v_profit_daily WHERE day = $1`, day).
+		Scan(&profit); err != nil || profit != -100 {
+		t.Fatalf("profit: %v %v", err, profit)
+	}
+}

@@ -37,6 +37,7 @@ type session struct {
 	prompt  *prompt      // ждём ответ на вопрос бота
 	batch   *cardRef     // открытая карточка партии: в неё добавляется товар из inline-поиска
 	expense *expenseCard // черновик расхода
+	adjust  *adjustCard  // черновик списания / инвентаризации
 }
 
 // cardRef — сообщение-карточка сущности id.
@@ -96,6 +97,7 @@ func New(token string, st *store.Store, admins []int64, loc *time.Location) (*Ap
 			pickOrder:        orderPicker{st},
 			pickProduct:      productPicker{st},
 			pickCustomerCard: customerCardPicker{st},
+			pickStockLot:     stockLotPicker{st},
 		},
 	}
 	for _, id := range admins {
@@ -155,6 +157,8 @@ func (a *App) handle(ctx context.Context, _ *tgbot.Bot, u *models.Update) {
 			a.onBatchCallback(ctx, s, cq)
 		case "e":
 			a.onExpenseCallback(ctx, s, cq)
+		case "s":
+			a.onStockCallback(ctx, s, cq)
 		case "c":
 			a.onCustomerCallback(ctx, s, cq)
 		default:
@@ -204,6 +208,8 @@ func (a *App) onMessage(ctx context.Context, s *session, m *models.Message) {
 			a.sendOrderCard(ctx, m.Chat.ID, id)
 		case pickCustomerCard:
 			a.renderCustomer(ctx, m.Chat.ID, 0, id, 0, "")
+		case pickStockLot:
+			a.onAdjustPick(ctx, s, id)
 		case pickProduct:
 			a.onProductPick(ctx, s, id, rest)
 		default:
@@ -248,7 +254,7 @@ func (a *App) showStock(ctx context.Context, chatID int64) {
 		total, value = total+l.QtyLeft, value+v
 	}
 	fmt.Fprintf(&b, "\nВсего %d шт. на %s по себестоимости", total, order.Rub(value))
-	a.send(ctx, chatID, b.String(), mainMenu())
+	a.send(ctx, chatID, b.String(), stockKeyboard())
 }
 
 // --- обёртки над API: ошибки логируем, сценарии от них не ветвятся ---

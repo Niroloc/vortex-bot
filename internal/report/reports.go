@@ -6,10 +6,11 @@ import (
 )
 
 var (
-	directions = map[string]string{"in": "Приход", "out": "Расход"}
-	activities = expense.ActivityLabels()
-	statuses   = order.StatusLabels()
-	deliveries = order.DeliveryLabels()
+	directions    = map[string]string{"in": "Приход", "out": "Расход"}
+	activities    = expense.ActivityLabels()
+	statuses      = order.StatusLabels()
+	deliveries    = order.DeliveryLabels()
+	adjustReasons = map[string]string{"writeoff": "Списание", "inventory": "Инвентаризация"}
 )
 
 // All — отчёты в порядке показа в боте.
@@ -168,6 +169,23 @@ var All = []Report{
 					{Title: "Стоимость остатка", Format: Money, Sum: true, Width: 17},
 				},
 				Note: "«Продано» включает подарки и неоплаченные заказы; отменённые не учитываются.",
+			},
+			{
+				Name: "Корректировки",
+				SQL: `SELECT sa.adjusted_on, s.product, s.batch, sa.reason::text, sa.qty,
+						(sa.qty * s.unit_cost)::float8, COALESCE(sa.note, '')
+					FROM stock_adjustments sa JOIN v_stock s ON s.lot_id = sa.lot_id
+					ORDER BY sa.adjusted_on, sa.id`,
+				Columns: []Column{
+					{Title: "Дата", Format: Date, Width: 12},
+					{Title: "Товар", Width: 30},
+					{Title: "Партия", Width: 16},
+					{Title: "Причина", Labels: adjustReasons, Width: 16},
+					{Title: "Штук", Format: Int, Sum: true, Width: 8},
+					{Title: "По себестоимости", Format: Money, Sum: true, Width: 17},
+					{Title: "Комментарий", Width: 40},
+				},
+				Note: "Списания и итоги инвентаризаций за всё время. В ОПиУ попадают как «потери запасов».",
 			},
 			{
 				Name: "Производство",
