@@ -2,6 +2,7 @@ package order
 
 // Statuses — статусы заказа в порядке жизненного цикла (значения enum order_status).
 var Statuses = []struct{ Code, Label string }{
+	{"preorder", "🕐 Предзаказ"},
 	{"awaiting_payment", "⏳ Ожидает оплаты"},
 	{"assembling", "📦 Собирается"},
 	{"waiting_customer", "🕓 Ждёт трек от клиента"},
@@ -11,7 +12,7 @@ var Statuses = []struct{ Code, Label string }{
 }
 
 // OpenStatuses — заказы, по которым ещё есть работа.
-var OpenStatuses = []string{"awaiting_payment", "assembling", "waiting_customer"}
+var OpenStatuses = []string{"preorder", "awaiting_payment", "assembling", "waiting_customer"}
 
 func StatusLabel(code string) string {
 	for _, s := range Statuses {

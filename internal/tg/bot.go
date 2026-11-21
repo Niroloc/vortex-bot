@@ -98,6 +98,7 @@ func New(token string, st *store.Store, admins []int64, loc *time.Location) (*Ap
 			pickProduct:      productPicker{st},
 			pickCustomerCard: customerCardPicker{st},
 			pickStockLot:     stockLotPicker{st},
+			pickAnyLot:       stockLotPicker{st},
 		},
 	}
 	for _, id := range admins {

@@ -17,14 +17,27 @@ import (
 
 // Сценарий «Новый заказ»: одно сообщение-карточка, которое правится на месте.
 
-const draftTitle = "🧾 Новый заказ"
+func draftTitle(d *order.Draft) string {
+	switch {
+	case d.ReplaceNumber != nil:
+		return fmt.Sprintf("📝 Оформление предзаказа №%d", *d.ReplaceNumber)
+	case d.Preorder:
+		return "🕐 Новый предзаказ"
+	}
+	return "🧾 Новый заказ"
+}
 
 func (a *App) startOrder(ctx context.Context, s *session, chatID int64) {
+	a.openDraft(ctx, s, chatID, order.NewDraft())
+}
+
+// openDraft показывает черновик новым сообщением-карточкой.
+func (a *App) openDraft(ctx context.Context, s *session, chatID int64, d *order.Draft) {
 	if s.draft != nil {
 		a.edit(ctx, s.chatID, s.cardID, s.draft.Text("🗑 Черновик заменён новым"), nil)
 	}
-	s.draft, s.chatID = order.NewDraft(), chatID
-	if m := a.send(ctx, chatID, s.draft.Text(draftTitle), cardKeyboard(s.draft)); m != nil {
+	s.draft, s.chatID = d, chatID
+	if m := a.send(ctx, chatID, d.Text(draftTitle(d)), cardKeyboard(d)); m != nil {
 		s.cardID = m.ID
 	}
 }
@@ -33,7 +46,7 @@ func (a *App) renderCard(ctx context.Context, s *session, markup *models.InlineK
 	if markup == nil {
 		markup = cardKeyboard(s.draft)
 	}
-	a.edit(ctx, s.chatID, s.cardID, s.draft.Text(draftTitle), markup)
+	a.edit(ctx, s.chatID, s.cardID, s.draft.Text(draftTitle(s.draft)), markup)
 }
 
 func (a *App) onOrderPick(ctx context.Context, s *session, kind string, id int, rest string) {
@@ -54,7 +67,7 @@ func (a *App) onOrderPick(ctx context.Context, s *session, kind string, id int, 
 			break
 		}
 		d.SetCustomer(c)
-	case pickLot:
+	case pickLot, pickAnyLot:
 		l, err := a.store.Lot(ctx, id)
 		if err != nil {
 			d.Notice = "⚠️ Лот не найден"
@@ -87,6 +100,10 @@ func (a *App) onOrderCallback(ctx context.Context, s *session, cq *models.Callba
 		d.SetRetail()
 	case "paid":
 		d.Paid = !d.Paid
+	case "pre":
+		d.TogglePreorder()
+	case "comment":
+		d.AskComment()
 	case "dlv":
 		if arg == "" {
 			a.renderCard(ctx, s, deliveryKeyboard())
@@ -125,11 +142,20 @@ func (a *App) saveOrder(ctx context.Context, s *session) {
 	switch {
 	case errors.As(err, &noStock):
 		d.Notice = "⚠️ " + noStock.Error()
+	case errors.Is(err, store.ErrNotPreorder):
+		d.Notice = "⚠️ " + err.Error()
 	case err != nil:
 		slog.Error("create order", "err", err)
 		d.Notice = "⚠️ Не удалось сохранить заказ, подробности в логах"
 	default:
-		a.edit(ctx, s.chatID, s.cardID, d.Text(fmt.Sprintf("✅ Заказ №%d сохранён", number)), nil)
+		done := fmt.Sprintf("✅ Заказ №%d сохранён", number)
+		switch {
+		case d.Preorder:
+			done = fmt.Sprintf("✅ Предзаказ №%d сохранён", number)
+		case d.ReplaceID != 0:
+			done = fmt.Sprintf("✅ Предзаказ №%d оформлен как заказ", number)
+		}
+		a.edit(ctx, s.chatID, s.cardID, d.Text(done), nil)
 		s.draft = nil
 		return
 	}
@@ -157,7 +183,11 @@ func cardKeyboard(d *order.Draft) *models.InlineKeyboardMarkup {
 		if d.Amount != nil {
 			amount = "💰 " + order.Rub(float64(*d.Amount))
 		}
-		rows = append(rows, []models.InlineKeyboardButton{switchButton("➕ Позиция", pickLot+" "), cb(amount, "amount")})
+		if d.Preorder {
+			rows = append(rows, []models.InlineKeyboardButton{switchButton("➕ Позиция (любой диск)", pickAnyLot+" ")})
+		} else {
+			rows = append(rows, []models.InlineKeyboardButton{switchButton("➕ Позиция", pickLot+" "), cb(amount, "amount")})
+		}
 	}
 	var rm []models.InlineKeyboardButton
 	for i := range d.Items {
@@ -170,8 +200,19 @@ func cardKeyboard(d *order.Draft) *models.InlineKeyboardMarkup {
 	if d.Paid {
 		paid = "💳 Оплачен ✓"
 	}
-	rows = append(rows,
-		[]models.InlineKeyboardButton{cb("🚚 "+order.DeliveryLabel(d.Delivery), "dlv"), cb(paid, "paid")},
+	options := []models.InlineKeyboardButton{cb("🚚 "+order.DeliveryLabel(d.Delivery), "dlv")}
+	if !d.Preorder {
+		options = append(options, cb(paid, "paid"))
+	}
+	pre := []models.InlineKeyboardButton{cb("💬 Комментарий", "comment")}
+	if d.ReplaceID == 0 { // оформляемый предзаказ обратно в предзаказ не переключаем
+		label := "🕐 Предзаказ"
+		if d.Preorder {
+			label += " ✓"
+		}
+		pre = append(pre, cb(label, "pre"))
+	}
+	rows = append(rows, options, pre,
 		[]models.InlineKeyboardButton{cb("✅ Сохранить", "save"), cb("✖️ Отмена", "cancel")},
 	)
 	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}

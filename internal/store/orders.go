@@ -10,20 +10,27 @@ import (
 )
 
 type OrderSummary struct {
-	ID        int
-	Number    *int
-	OrderedOn time.Time
-	Customer  *string // nil — розница
-	Status    string
-	Delivery  string
-	Track     *string
-	Qty       int
-	Amount    float64
-	Paid      float64
-	Cost      float64
+	ID         int
+	Number     *int
+	OrderedOn  time.Time
+	CustomerID *int
+	Customer   *string // nil — розница
+	Status     string
+	Delivery   string
+	Track      *string
+	Qty        int
+	Amount     float64
+	Paid       float64
+	Cost       float64
+	NoAmount   bool // сумма не указана — предзаказ (или отменённый предзаказ)
+	Comment    string
 }
 
+// IsPreorder — заказ в статусе «Предзаказ».
+func (o OrderSummary) IsPreorder() bool { return o.Status == "preorder" }
+
 type OrderItem struct {
+	LotID          int
 	Product, Batch string
 	Qty            int
 }
@@ -35,13 +42,13 @@ type OrderDetail struct {
 
 var ErrNothingToPay = errors.New("заказ уже оплачен")
 
-const orderColumns = `order_id, number, ordered_on, customer, status::text, delivery_method::text, track_number,
-	qty::int, amount::float8, paid::float8, cogs::float8`
+const orderColumns = `order_id, number, ordered_on, customer_id, customer, status::text, delivery_method::text,
+	track_number, qty::int, COALESCE(amount, 0)::float8, paid::float8, cogs::float8, amount IS NULL, COALESCE(comment, '')`
 
 func scanOrder(r pgx.Row) (OrderSummary, error) {
 	var o OrderSummary
-	return o, r.Scan(&o.ID, &o.Number, &o.OrderedOn, &o.Customer, &o.Status, &o.Delivery, &o.Track,
-		&o.Qty, &o.Amount, &o.Paid, &o.Cost)
+	return o, r.Scan(&o.ID, &o.Number, &o.OrderedOn, &o.CustomerID, &o.Customer, &o.Status, &o.Delivery, &o.Track,
+		&o.Qty, &o.Amount, &o.Paid, &o.Cost, &o.NoAmount, &o.Comment)
 }
 
 func (s *Store) queryOrders(ctx context.Context, sql string, args ...any) ([]OrderSummary, error) {
@@ -74,7 +81,7 @@ func (s *Store) Order(ctx context.Context, id int) (OrderDetail, error) {
 		return OrderDetail{}, err
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT p.name, b.name, oi.qty
+		SELECT oi.lot_id, p.name, b.name, oi.qty
 		FROM order_items oi
 		JOIN lots l     ON l.id = oi.lot_id
 		JOIN products p ON p.id = l.product_id
@@ -86,13 +93,29 @@ func (s *Store) Order(ctx context.Context, id int) (OrderDetail, error) {
 	}
 	items, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (OrderItem, error) {
 		var it OrderItem
-		return it, r.Scan(&it.Product, &it.Batch, &it.Qty)
+		return it, r.Scan(&it.LotID, &it.Product, &it.Batch, &it.Qty)
 	})
 	return OrderDetail{OrderSummary: sum, Items: items}, err
 }
 
+// ErrStatusTransition — предзаказ нельзя превратить в обычный заказ сменой статуса (нет суммы,
+// склад не проверен) и наоборот; предзаказ оформляется через CreateOrder с ReplaceID.
+var ErrStatusTransition = errors.New("предзаказ оформляется кнопкой «Оформить заказ»")
+
+// SetStatus меняет статус. Отменить можно любой заказ; иначе заказ без суммы остаётся предзаказом,
+// а заказ с суммой не может стать предзаказом.
 func (s *Store) SetStatus(ctx context.Context, id int, status string) error {
-	_, err := s.pool.Exec(ctx, `UPDATE orders SET status = $2 WHERE id = $1`, id, status)
+	tag, err := s.pool.Exec(ctx, `UPDATE orders SET status = $2::order_status
+		WHERE id = $1 AND ($2::order_status = 'cancelled' OR ($2::order_status = 'preorder') = (amount IS NULL))`, id, status)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrStatusTransition
+	}
+	return err
+}
+
+// SetComment сохраняет комментарий к заказу; пустая строка стирает его.
+func (s *Store) SetComment(ctx context.Context, id int, comment string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE orders SET comment = $2 WHERE id = $1`, id, noteArg(comment))
 	return err
 }
 

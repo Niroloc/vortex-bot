@@ -116,3 +116,38 @@ func TestDraftCustomerAndText(t *testing.T) {
 		}
 	}
 }
+
+func TestPreorderDraft(t *testing.T) {
+	d := NewDraft()
+	d.TogglePreorder()
+	if err := d.Validate(); err == nil {
+		t.Fatal("empty preorder must fail")
+	}
+	d.AskComment()
+	if err := d.Input("хочет синий, когда будет"); err != nil || d.Comment != "хочет синий, когда будет" || d.WaitsInput() {
+		t.Fatalf("comment: %v %q", err, d.Comment)
+	}
+	if err := d.Validate(); err != nil {
+		t.Fatal("preorder with comment only:", err)
+	}
+	d.Select(store.Lot{ID: 7, Product: "CREAM", Batch: "NEXT", QtyLeft: 0})
+	if err := d.Input("2"); err != nil || len(d.Items) != 1 {
+		t.Fatalf("preorder ignores stock: %v", err)
+	}
+	o := d.ToNewOrder()
+	if !o.Preorder || o.Amount != 0 || o.Comment == "" {
+		t.Fatalf("to new order: %+v", o)
+	}
+	if !strings.Contains(d.Text("x"), "Предзаказ") || strings.Contains(d.Text("x"), "Оплата") {
+		t.Fatal(d.Text("x"))
+	}
+	d.TogglePreorder()
+	d.Select(store.Lot{ID: 8, QtyLeft: 0})
+	if err := d.Input("1"); err == nil {
+		t.Fatal("regular order must check stock")
+	}
+	d.AskComment()
+	if _ = d.Input("-"); d.Comment != "" {
+		t.Fatal("dash must clear comment")
+	}
+}

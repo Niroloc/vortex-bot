@@ -74,7 +74,7 @@ var All = []Report{
 				SQL: `SELECT number, ordered_on, COALESCE(customer, 'Розница'), status::text,
 						qty::int, amount::float8, cogs::float8, profit::float8
 					FROM v_order_totals
-					WHERE status <> 'cancelled' AND ordered_on >= $1 AND ordered_on < $2
+					WHERE status NOT IN ('cancelled', 'preorder') AND ordered_on >= $1 AND ordered_on < $2
 					ORDER BY ordered_on, number NULLS LAST, order_id`,
 				Columns: []Column{
 					{Title: "№", Format: Int, Width: 6},
@@ -132,7 +132,7 @@ var All = []Report{
 					 JOIN products p ON p.id = l.product_id
 					 JOIN batches b  ON b.id = l.batch_id
 					 WHERE oi.order_id = t.order_id),
-					t.qty::int, t.amount::float8, t.paid::float8
+					t.qty::int, t.amount::float8, t.paid::float8, t.comment
 				FROM v_order_totals t
 				WHERE t.ordered_on >= $1 AND t.ordered_on < $2
 				ORDER BY t.ordered_on, t.number NULLS LAST, t.order_id`,
@@ -147,7 +147,9 @@ var All = []Report{
 				{Title: "Дисков", Format: Int, Sum: true, Width: 8},
 				{Title: "Сумма", Format: Money, Sum: true},
 				{Title: "Оплачено", Format: Money, Sum: true},
+				{Title: "Комментарий", Width: 40},
 			},
+			Note: "Предзаказы — без суммы, со склада не списываются и в ОПиУ не входят.",
 		}},
 	},
 	{

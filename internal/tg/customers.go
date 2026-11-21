@@ -133,7 +133,7 @@ func customerCardKeyboard(c store.CustomerInfo, orders []store.OrderSummary, pag
 	}
 	for _, o := range orders {
 		rows = append(rows, []models.InlineKeyboardButton{ccb(
-			fmt.Sprintf("%s %s · %s · %s", statusIcon(o.Status), orderName(o), o.OrderedOn.Format("02.01.06"), order.Rub(o.Amount)),
+			fmt.Sprintf("%s %s · %s · %s", statusIcon(o.Status), orderName(o), o.OrderedOn.Format("02.01.06"), amountText(o)),
 			fmt.Sprintf("order:%d", o.ID))})
 	}
 	rows = append(rows, []models.InlineKeyboardButton{ccb("← К списку", fmt.Sprintf("list:%d", page))})

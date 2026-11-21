@@ -522,3 +522,84 @@ func TestStockAdjustments(t *testing.T) {
 		t.Fatalf("profit: %v %v", err, profit)
 	}
 }
+
+func TestPreorder(t *testing.T) {
+	st, pool := testStore(t)
+	ctx := context.Background()
+	day := time.Date(2026, 11, 21, 0, 0, 0, 0, time.UTC)
+	left := func() int {
+		l, err := st.Lot(ctx, 3) // ICE CREAM: выпущено 3
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l.QtyLeft
+	}
+	// больше, чем есть, и без суммы — предзаказ можно
+	n, err := st.CreateOrder(ctx, store.NewOrder{CustomerID: 1, OrderedOn: day, Delivery: "yandex", Preorder: true,
+		Amount: 999, Paid: true, Comment: "ждёт новую партию", Items: []store.NewItem{{LotID: 3, Qty: 5}}})
+	if err != nil || left() != 3 {
+		t.Fatalf("preorder: %v, left %d", err, left())
+	}
+	var id int
+	var amount *float64
+	if err := pool.QueryRow(ctx, `SELECT id, amount::float8 FROM orders WHERE number = $1 AND status = 'preorder'`, n).
+		Scan(&id, &amount); err != nil || amount != nil {
+		t.Fatalf("stored: %v %v", err, amount)
+	}
+	o, err := st.Order(ctx, id)
+	if err != nil || !o.IsPreorder() || !o.NoAmount || o.Comment != "ждёт новую партию" || o.Items[0].LotID != 3 {
+		t.Fatalf("order: %v %+v", err, o)
+	}
+	var paid float64
+	_ = pool.QueryRow(ctx, `SELECT COALESCE(sum(amount), 0)::float8 FROM payments WHERE order_id = $1`, id).Scan(&paid)
+	if paid != 0 {
+		t.Fatal("preorder must not be paid")
+	}
+	// клиенту и в ОПиУ не считается
+	c, _ := st.CustomerInfo(ctx, 1)
+	var revenue float64
+	_ = pool.QueryRow(ctx, `SELECT COALESCE(sum(revenue), 0)::float8 FROM v_pnl_monthly WHERE month = '2026-11-01'`).Scan(&revenue)
+	if c.Orders != 0 || revenue != 0 {
+		t.Fatalf("counted: orders %d revenue %v", c.Orders, revenue)
+	}
+	// сменой статуса предзаказ не оформить
+	if err := st.SetStatus(ctx, id, "shipped"); !errors.Is(err, store.ErrStatusTransition) {
+		t.Fatalf("status transition: %v", err)
+	}
+	if err := st.SetStatus(ctx, 1, "preorder"); !errors.Is(err, store.ErrStatusTransition) {
+		t.Fatalf("regular to preorder: %v", err)
+	}
+	// оформление: склад проверяется, номер сохраняется
+	conv := store.NewOrder{CustomerID: 1, OrderedOn: day, Delivery: "yandex", Amount: 2400, Paid: true,
+		Comment: "оформлен", ReplaceID: id, Items: []store.NewItem{{LotID: 3, Qty: 5}}}
+	var noStock *store.ErrNoStock
+	if _, err := st.CreateOrder(ctx, conv); !errors.As(err, &noStock) {
+		t.Fatalf("convert must check stock: %v", err)
+	}
+	conv.Items[0].Qty = 2
+	if m, err := st.CreateOrder(ctx, conv); err != nil || m != n || left() != 1 {
+		t.Fatalf("convert: %v number %d (want %d), left %d", err, m, n, left())
+	}
+	if o, _ = st.Order(ctx, id); o.Status != "assembling" || o.Amount != 2400 || o.Paid != 2400 || len(o.Items) != 1 {
+		t.Fatalf("converted: %+v", o)
+	}
+	if _, err := st.CreateOrder(ctx, conv); !errors.Is(err, store.ErrNotPreorder) {
+		t.Fatalf("second convert: %v", err)
+	}
+	// отменённый предзаказ можно вернуть в предзаказ
+	n2, _ := st.CreateOrder(ctx, store.NewOrder{OrderedOn: day, Delivery: "pickup", Preorder: true, Comment: "x"})
+	var id2 int
+	_ = pool.QueryRow(ctx, `SELECT id FROM orders WHERE number = $1`, n2).Scan(&id2)
+	if err := st.SetStatus(ctx, id2, "cancelled"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetStatus(ctx, id2, "preorder"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetComment(ctx, id2, " "); err != nil {
+		t.Fatal(err)
+	}
+	if o, _ = st.Order(ctx, id2); o.Comment != "" {
+		t.Fatalf("comment not cleared: %q", o.Comment)
+	}
+}

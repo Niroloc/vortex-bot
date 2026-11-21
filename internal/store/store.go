@@ -48,7 +48,14 @@ type NewOrder struct {
 	Paid            bool
 	Amount          int64 // сумма заказа целиком, рубли; 0 — подарок
 	Items           []NewItem
+	Comment         string
+	// Preorder — предзаказ: без суммы и оплаты, остаток не проверяется и не уменьшается, позиции необязательны.
+	Preorder bool
+	// ReplaceID — оформить существующий предзаказ: тот же номер, позиции и поля заменяются.
+	ReplaceID int
 }
+
+var ErrNotPreorder = errors.New("заказ уже не предзаказ — возможно, его оформили или отменили")
 
 // ErrNoStock — в лоте не хватает дисков.
 type ErrNoStock struct {
@@ -70,7 +77,7 @@ func (s *Store) SearchCustomers(ctx context.Context, q string, limit int) ([]Cus
 	rows, err := s.pool.Query(ctx, `
 		SELECT c.id, c.name, count(o.id)::int, max(o.ordered_on)
 		FROM customers c
-		LEFT JOIN orders o ON o.customer_id = c.id AND o.status <> 'cancelled'
+		LEFT JOIN orders o ON o.customer_id = c.id AND o.status NOT IN ('cancelled', 'preorder')
 		WHERE $1 = '' OR c.name ILIKE $1 || '%' OR c.name ILIKE '% ' || $1 || '%'
 		GROUP BY c.id
 		ORDER BY max(o.ordered_on) DESC NULLS LAST, c.name
@@ -122,7 +129,7 @@ func (s *Store) Stock(ctx context.Context) ([]Lot, error) {
 
 // CreateOrder сохраняет заказ целиком и возвращает присвоенный номер.
 func (s *Store) CreateOrder(ctx context.Context, o NewOrder) (number int, err error) {
-	if len(o.Items) == 0 {
+	if len(o.Items) == 0 && !o.Preorder {
 		return 0, errors.New("в заказе нет позиций")
 	}
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
@@ -130,11 +137,24 @@ func (s *Store) CreateOrder(ctx context.Context, o NewOrder) (number int, err er
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('orders'))`); err != nil {
 			return err
 		}
+		if o.ReplaceID != 0 {
+			var ok bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM orders WHERE id = $1 AND status = 'preorder')`,
+				o.ReplaceID).Scan(&ok); err != nil {
+				return err
+			}
+			if !ok {
+				return ErrNotPreorder
+			}
+		}
 		want := map[int]int{}
 		for _, it := range o.Items {
 			want[it.LotID] += it.Qty
 		}
 		for lotID, qty := range want {
+			if o.Preorder {
+				break
+			}
 			l, err := scanLot(tx.QueryRow(ctx, `SELECT `+lotColumns+` FROM v_stock WHERE lot_id = $1`, lotID))
 			if err != nil {
 				return fmt.Errorf("лот %d: %w", lotID, err)
@@ -155,20 +175,41 @@ func (s *Store) CreateOrder(ctx context.Context, o NewOrder) (number int, err er
 			customerID = &id
 		}
 
-		status := "awaiting_payment"
-		if o.Paid || o.Amount == 0 {
+		status, amount := "awaiting_payment", &o.Amount
+		switch {
+		case o.Preorder:
+			status, amount, o.Paid = "preorder", nil, false
+		case o.Paid || o.Amount == 0:
 			status = "assembling"
 		}
-		if err := tx.QueryRow(ctx, `SELECT COALESCE(max(number), 0) + 1 FROM orders`).Scan(&number); err != nil {
-			return err
-		}
 		var orderID int
-		if err := tx.QueryRow(ctx, `
-			INSERT INTO orders (number, customer_id, ordered_on, status, delivery_method, amount)
-			VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-			number, customerID, o.OrderedOn, status, o.Delivery, o.Amount,
-		).Scan(&orderID); err != nil {
-			return err
+		if o.ReplaceID != 0 {
+			err := tx.QueryRow(ctx, `
+				UPDATE orders SET customer_id = $2, ordered_on = $3, status = $4, delivery_method = $5,
+				                  amount = $6, comment = $7
+				WHERE id = $1 AND status = 'preorder' RETURNING id, number`,
+				o.ReplaceID, customerID, o.OrderedOn, status, o.Delivery, amount, noteArg(o.Comment),
+			).Scan(&orderID, &number)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotPreorder
+			}
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `DELETE FROM order_items WHERE order_id = $1`, orderID); err != nil {
+				return err
+			}
+		} else {
+			if err := tx.QueryRow(ctx, `SELECT COALESCE(max(number), 0) + 1 FROM orders`).Scan(&number); err != nil {
+				return err
+			}
+			if err := tx.QueryRow(ctx, `
+				INSERT INTO orders (number, customer_id, ordered_on, status, delivery_method, amount, comment)
+				VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+				number, customerID, o.OrderedOn, status, o.Delivery, amount, noteArg(o.Comment),
+			).Scan(&orderID); err != nil {
+				return err
+			}
 		}
 		for _, it := range o.Items {
 			if _, err := tx.Exec(ctx, `INSERT INTO order_items (order_id, lot_id, qty) VALUES ($1, $2, $3)`,

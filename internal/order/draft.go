@@ -41,10 +41,15 @@ type Draft struct {
 	Amount          *int64 // сумма заказа целиком; nil — ещё не указана
 	Delivery        string
 	Paid            bool
+	Comment         string
+	Preorder        bool // предзаказ: без суммы и оплаты, склад не проверяется
+	ReplaceID       int  // оформляем существующий предзаказ
+	ReplaceNumber   *int
 
-	Pending     *store.Lot // лот выбран, ждём количество
-	AwaitAmount bool       // ждём сумму заказа
-	Notice      string     // подсказка или ошибка последнего действия
+	Pending      *store.Lot // лот выбран, ждём количество
+	AwaitAmount  bool       // ждём сумму заказа
+	AwaitComment bool       // ждём комментарий
+	Notice       string     // подсказка или ошибка последнего действия
 }
 
 func NewDraft() *Draft {
@@ -65,20 +70,35 @@ func (d *Draft) SetRetail() {
 
 // Select выбирает лот, для которого следующим сообщением придёт количество.
 func (d *Draft) Select(l store.Lot) {
-	d.Pending, d.AwaitAmount = &l, false
+	d.CancelInput()
+	d.Pending = &l
 }
 
 func (d *Draft) AskAmount() {
-	d.Pending, d.AwaitAmount = nil, true
+	d.CancelInput()
+	d.AwaitAmount = true
+}
+
+func (d *Draft) AskComment() {
+	d.CancelInput()
+	d.AwaitComment = true
 }
 
 func (d *Draft) CancelInput() {
-	d.Pending, d.AwaitAmount = nil, false
+	d.Pending, d.AwaitAmount, d.AwaitComment = nil, false, false
+}
+
+// TogglePreorder переключает предзаказ; у предзаказа нет суммы и оплаты.
+func (d *Draft) TogglePreorder() {
+	d.Preorder = !d.Preorder
+	if d.Preorder {
+		d.Amount, d.Paid, d.AwaitAmount = nil, false, false
+	}
 }
 
 // WaitsInput — следующее текстовое сообщение предназначено черновику.
 func (d *Draft) WaitsInput() bool {
-	return d.Pending != nil || d.AwaitAmount
+	return d.Pending != nil || d.AwaitAmount || d.AwaitComment
 }
 
 // Input применяет текстовый ввод: количество для выбранного лота или сумму заказа.
@@ -92,6 +112,12 @@ func (d *Draft) Input(text string) error {
 			return err
 		}
 		d.Amount, d.AwaitAmount = &amount, false
+		return nil
+	case d.AwaitComment:
+		if text = strings.TrimSpace(text); text == "-" {
+			text = ""
+		}
+		d.Comment, d.AwaitComment = text, false
 		return nil
 	}
 	return errors.New("сначала выберите позицию или сумму")
@@ -107,7 +133,7 @@ func (d *Draft) addPending(text string) error {
 	if i >= 0 {
 		inDraft = d.Items[i].Qty
 	}
-	if left := d.Pending.QtyLeft - inDraft; qty > left {
+	if left := d.Pending.QtyLeft - inDraft; qty > left && !d.Preorder {
 		return fmt.Errorf("в наличии только %d", left)
 	}
 	if i >= 0 {
@@ -143,6 +169,12 @@ func (d *Draft) Cost() (cost float64) {
 
 // Validate — можно ли сохранять.
 func (d *Draft) Validate() error {
+	if d.Preorder {
+		if len(d.Items) == 0 && strings.TrimSpace(d.Comment) == "" {
+			return errors.New("добавьте позицию или комментарий: что хочет клиент")
+		}
+		return nil
+	}
 	if len(d.Items) == 0 {
 		return errors.New("добавьте хотя бы одну позицию")
 	}
@@ -158,8 +190,11 @@ func (d *Draft) ToNewOrder() store.NewOrder {
 		NewCustomerName: d.NewCustomerName,
 		Delivery:        d.Delivery,
 		Paid:            d.Paid,
+		Comment:         d.Comment,
+		Preorder:        d.Preorder,
+		ReplaceID:       d.ReplaceID,
 	}
-	if d.Amount != nil {
+	if d.Amount != nil && !d.Preorder {
 		o.Amount = *d.Amount
 	}
 	for _, it := range d.Items {
@@ -218,19 +253,29 @@ func (d *Draft) Text(title string) string {
 		fmt.Fprintf(&b, "%d. %s\n", i+1, it.Line())
 		qty += it.Qty
 	}
-	paid := "не оплачен"
-	if d.Paid {
-		paid = "оплачен"
+	if d.Preorder {
+		fmt.Fprintf(&b, "Доставка: %s\n", DeliveryLabel(d.Delivery))
+	} else {
+		paid := "не оплачен"
+		if d.Paid {
+			paid = "оплачен"
+		}
+		fmt.Fprintf(&b, "Доставка: %s\nОплата: %s\n", DeliveryLabel(d.Delivery), paid)
 	}
-	fmt.Fprintf(&b, "Доставка: %s\nОплата: %s\n", DeliveryLabel(d.Delivery), paid)
+	if d.Comment != "" {
+		fmt.Fprintf(&b, "Комментарий: %s\n", d.Comment)
+	}
 
 	b.WriteString("\n")
 	if qty > 0 {
 		fmt.Fprintf(&b, "Дисков: %d · ", qty)
 	}
-	if d.Amount == nil {
+	switch {
+	case d.Preorder:
+		b.WriteString("🕐 Предзаказ: без суммы, со склада не списывается\n")
+	case d.Amount == nil:
 		b.WriteString("Сумма: не указана\n")
-	} else {
+	default:
 		fmt.Fprintf(&b, "Сумма: %s", Rub(float64(*d.Amount)))
 		if *d.Amount == 0 {
 			b.WriteString(" (подарок)")
@@ -255,6 +300,8 @@ func (d *Draft) Text(title string) string {
 		fmt.Fprintf(&b, "\n✏️ %s · %s (в наличии %d): отправьте количество\n", d.Pending.Product, d.Pending.Batch, left)
 	case d.AwaitAmount:
 		b.WriteString("\n✏️ Отправьте сумму заказа целиком, например «5600»; 0 — подарок\n")
+	case d.AwaitComment:
+		b.WriteString("\n✏️ Отправьте комментарий к заказу; «-» — стереть\n")
 	}
 	if d.Notice != "" {
 		fmt.Fprintf(&b, "\n%s\n", d.Notice)

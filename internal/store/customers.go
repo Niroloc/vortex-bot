@@ -33,7 +33,7 @@ const customerInfoSQL = `
 
 const customerInfoFrom = `
 	FROM customers cu
-	LEFT JOIN v_order_totals t ON t.customer_id = cu.id AND t.status <> 'cancelled'`
+	LEFT JOIN v_order_totals t ON t.customer_id = cu.id AND t.status NOT IN ('cancelled', 'preorder')`
 
 func scanCustomerInfo(r pgx.Row, extra ...any) (CustomerInfo, error) {
 	var c CustomerInfo

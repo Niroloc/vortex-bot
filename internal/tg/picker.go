@@ -22,6 +22,7 @@ const (
 	pickCustomer     = "клиент"
 	pickCustomerCard = "клиенты"
 	pickStockLot     = "лот"
+	pickAnyLot       = "диски" // все лоты, включая нулевой остаток, — для предзаказа
 	pickLot          = "диск"
 	pickOrder        = "заказ"
 	pickProduct      = "товар"
