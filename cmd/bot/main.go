@@ -37,6 +37,9 @@ func run() error {
 	if err := db.Migrate(ctx, pool, migrations.FS); err != nil {
 		return err
 	}
+	if err := db.EnsureReadOnlyRole(ctx, pool, cfg.ReadOnlyPassword); err != nil {
+		return err
+	}
 
 	app, err := tg.New(cfg.BotToken, store.New(pool), cfg.AdminIDs, cfg.Location)
 	if err != nil {

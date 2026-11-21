@@ -14,12 +14,15 @@ type Config struct {
 	DatabaseURL string
 	AdminIDs    []int64 // кому разрешено пользоваться ботом
 	Location    *time.Location
+	// ReadOnlyPassword — пароль роли vortex_ro для pgweb; пусто — роль без входа.
+	ReadOnlyPassword string
 }
 
 func Load() (Config, error) {
 	c := Config{
-		BotToken:    os.Getenv("BOT_TOKEN"),
-		DatabaseURL: os.Getenv("DATABASE_URL"),
+		BotToken:         os.Getenv("BOT_TOKEN"),
+		DatabaseURL:      os.Getenv("DATABASE_URL"),
+		ReadOnlyPassword: os.Getenv("READONLY_PASSWORD"),
 	}
 	if c.DatabaseURL == "" {
 		return c, fmt.Errorf("DATABASE_URL is not set")

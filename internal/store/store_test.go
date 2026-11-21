@@ -681,3 +681,43 @@ func TestEditPaymentsRefunds(t *testing.T) {
 		t.Fatal("order must be gone")
 	}
 }
+
+func TestReadOnlyRole(t *testing.T) {
+	_, pool := testStore(t)
+	ctx := context.Background()
+	if err := db.EnsureReadOnlyRole(ctx, pool, "ro'pass"); err != nil { // кавычка — проверка экранирования
+		t.Fatal(err)
+	}
+	cfg := pool.Config().ConnConfig.Copy()
+	cfg.User, cfg.Password = "vortex_ro", "ro'pass"
+	pc := pool.Config()
+	pc.ConnConfig = cfg
+	ro, err := pgxpool.NewWithConfig(ctx, pc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	var n int
+	if err := ro.QueryRow(ctx, `SELECT count(*) FROM v_order_totals`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("read: %v %d", err, n)
+	}
+	conn, err := ro.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, `SET default_transaction_read_only = off`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `DELETE FROM payments`); err == nil || !strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("write must be denied even without read-only session: %v", err)
+	}
+	if err := db.EnsureReadOnlyRole(ctx, pool, ""); err != nil {
+		t.Fatal(err)
+	}
+	var can bool
+	_ = pool.QueryRow(ctx, `SELECT rolcanlogin FROM pg_roles WHERE rolname = 'vortex_ro'`).Scan(&can)
+	if can {
+		t.Fatal("empty password must disable login")
+	}
+}

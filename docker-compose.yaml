@@ -36,5 +36,24 @@ services:
       db:
         condition: service_healthy
 
+  # Веб-клиент Postgres: таблицы, фильтры, произвольный SQL. Только чтение (роль vortex_ro),
+  # вход по логину/паролю. Порт открыт в домашнюю сеть: http://<адрес мини-ПК>/
+  pgweb:
+    image: sosedoff/pgweb:0.16.2
+    restart: unless-stopped
+    # точка входа образа — pgweb --bind=0.0.0.0 --listen=8081, здесь только остальные флаги
+    command: >
+      --host=db --port=5432 --db=vortex --ssl=disable
+      --user=vortex_ro --pass=${READONLY_PASSWORD:?set READONLY_PASSWORD in .env}
+      --auth-user=${PGWEB_USER:?set PGWEB_USER in .env} --auth-pass=${PGWEB_PASSWORD:?set PGWEB_PASSWORD in .env}
+      --readonly --lock-session --query-timeout=30
+    ports:
+      - "0.0.0.0:80:8081"
+    depends_on:
+      db:
+        condition: service_healthy
+      bot:
+        condition: service_started # бот при старте выставляет пароль роли vortex_ro
+
 volumes:
   db_data:

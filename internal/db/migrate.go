@@ -52,3 +52,20 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS) error {
 	}
 	return nil
 }
+
+// EnsureReadOnlyRole выставляет пароль роли vortex_ro (создана миграцией 0008) и разрешает вход;
+// пустой пароль запрещает вход. Пароль подставляется через format(%L), а не склейкой строк.
+func EnsureReadOnlyRole(ctx context.Context, pool *pgxpool.Pool, password string) error {
+	var stmt string
+	if err := pool.QueryRow(ctx, `SELECT CASE WHEN $1 = '' THEN 'ALTER ROLE vortex_ro NOLOGIN PASSWORD NULL'
+		ELSE format('ALTER ROLE vortex_ro LOGIN PASSWORD %L', $1::text) END`, password).Scan(&stmt); err != nil {
+		return err
+	}
+	if _, err := pool.Exec(ctx, stmt); err != nil {
+		return fmt.Errorf("read-only role: %w", err)
+	}
+	if password == "" {
+		slog.Info("READONLY_PASSWORD is empty: role vortex_ro cannot log in (pgweb disabled)")
+	}
+	return nil
+}
