@@ -37,7 +37,8 @@ type OrderItem struct {
 
 type OrderDetail struct {
 	OrderSummary
-	Items []OrderItem
+	Items    []OrderItem
+	Payments []Payment
 }
 
 var ErrNothingToPay = errors.New("заказ уже оплачен")
@@ -95,22 +96,53 @@ func (s *Store) Order(ctx context.Context, id int) (OrderDetail, error) {
 		var it OrderItem
 		return it, r.Scan(&it.LotID, &it.Product, &it.Batch, &it.Qty)
 	})
-	return OrderDetail{OrderSummary: sum, Items: items}, err
+	if err != nil {
+		return OrderDetail{}, err
+	}
+	pays, err := s.Payments(ctx, id)
+	return OrderDetail{OrderSummary: sum, Items: items, Payments: pays}, err
 }
 
 // ErrStatusTransition — предзаказ нельзя превратить в обычный заказ сменой статуса (нет суммы,
 // склад не проверен) и наоборот; предзаказ оформляется через CreateOrder с ReplaceID.
-var ErrStatusTransition = errors.New("предзаказ оформляется кнопкой «Оформить заказ»")
+var ErrStatusTransition = errors.New("предзаказ оформляется кнопкой «Оформить заказ», а заказ с суммой предзаказом не становится")
 
 // SetStatus меняет статус. Отменить можно любой заказ; иначе заказ без суммы остаётся предзаказом,
 // а заказ с суммой не может стать предзаказом.
+// Возврат из «Отменён» снова вычитает диски — проверяем остаток.
 func (s *Store) SetStatus(ctx context.Context, id int, status string) error {
-	tag, err := s.pool.Exec(ctx, `UPDATE orders SET status = $2::order_status
-		WHERE id = $1 AND ($2::order_status = 'cancelled' OR ($2::order_status = 'preorder') = (amount IS NULL))`, id, status)
-	if err == nil && tag.RowsAffected() == 0 {
-		return ErrStatusTransition
-	}
-	return err
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := lockStock(ctx, tx); err != nil {
+			return err
+		}
+		var old string
+		if err := tx.QueryRow(ctx, `SELECT status::text FROM orders WHERE id = $1`, id).Scan(&old); err != nil {
+			return err
+		}
+		if old == "cancelled" && status != "cancelled" && status != "preorder" {
+			rows, err := tx.Query(ctx, `SELECT `+lotColumns+`, oi.qty FROM order_items oi JOIN v_stock USING (lot_id)
+				WHERE oi.order_id = $1`, id)
+			if err != nil {
+				return err
+			}
+			var l Lot
+			var want int
+			if _, err := pgx.ForEachRow(rows, []any{&l.ID, &l.Product, &l.Batch, &l.QtyLeft, &l.UnitCost, &want}, func() error {
+				if l.QtyLeft < want {
+					return &ErrNoStock{Lot: l, Want: want}
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		tag, err := tx.Exec(ctx, `UPDATE orders SET status = $2::order_status
+			WHERE id = $1 AND ($2::order_status = 'cancelled' OR ($2::order_status = 'preorder') = (amount IS NULL))`, id, status)
+		if err == nil && tag.RowsAffected() == 0 {
+			return ErrStatusTransition
+		}
+		return err
+	})
 }
 
 // SetComment сохраняет комментарий к заказу; пустая строка стирает его.

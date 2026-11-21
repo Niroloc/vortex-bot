@@ -7,6 +7,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Niroloc/vortex-bot/internal/store"
 )
@@ -43,8 +44,11 @@ type Draft struct {
 	Paid            bool
 	Comment         string
 	Preorder        bool // предзаказ: без суммы и оплаты, склад не проверяется
-	ReplaceID       int  // оформляем существующий предзаказ
+	ReplaceID       int  // меняем существующий заказ (или оформляем предзаказ)
 	ReplaceNumber   *int
+	OldStatus       string      // статус изменяемого заказа
+	OrderedOn       *time.Time  // дата изменяемого заказа; nil — сегодня
+	Own             map[int]int // позиции изменяемого заказа, уже вычтенные из остатка: лот → шт
 
 	Pending      *store.Lot // лот выбран, ждём количество
 	AwaitAmount  bool       // ждём сумму заказа
@@ -133,7 +137,7 @@ func (d *Draft) addPending(text string) error {
 	if i >= 0 {
 		inDraft = d.Items[i].Qty
 	}
-	if left := d.Pending.QtyLeft - inDraft; qty > left && !d.Preorder {
+	if left := d.Pending.QtyLeft + d.Own[d.Pending.ID] - inDraft; qty > left && !d.Preorder {
 		return fmt.Errorf("в наличии только %d", left)
 	}
 	if i >= 0 {
@@ -253,7 +257,7 @@ func (d *Draft) Text(title string) string {
 		fmt.Fprintf(&b, "%d. %s\n", i+1, it.Line())
 		qty += it.Qty
 	}
-	if d.Preorder {
+	if !d.PaidToggle() {
 		fmt.Fprintf(&b, "Доставка: %s\n", DeliveryLabel(d.Delivery))
 	} else {
 		paid := "не оплачен"
@@ -293,7 +297,7 @@ func (d *Draft) Text(title string) string {
 
 	switch {
 	case d.Pending != nil:
-		left := d.Pending.QtyLeft
+		left := d.Pending.QtyLeft + d.Own[d.Pending.ID]
 		if i := d.itemIndex(d.Pending.ID); i >= 0 {
 			left -= d.Items[i].Qty
 		}
@@ -307,4 +311,15 @@ func (d *Draft) Text(title string) string {
 		fmt.Fprintf(&b, "\n%s\n", d.Notice)
 	}
 	return b.String()
+}
+
+// Converting — оформляем предзаказ в обычный заказ.
+func (d *Draft) Converting() bool {
+	return d.ReplaceID != 0 && d.OldStatus == "preorder" && !d.Preorder
+}
+
+// PaidToggle — показывать ли отметку оплаты: у новых и оформляемых предзаказов. У изменяемого заказа
+// оплата вносится платежами из карточки.
+func (d *Draft) PaidToggle() bool {
+	return !d.Preorder && (d.ReplaceID == 0 || d.Converting())
 }

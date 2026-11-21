@@ -583,8 +583,16 @@ func TestPreorder(t *testing.T) {
 	if o, _ = st.Order(ctx, id); o.Status != "assembling" || o.Amount != 2400 || o.Paid != 2400 || len(o.Items) != 1 {
 		t.Fatalf("converted: %+v", o)
 	}
-	if _, err := st.CreateOrder(ctx, conv); !errors.Is(err, store.ErrNotPreorder) {
-		t.Fatalf("second convert: %v", err)
+	// повторное сохранение — уже правка: статус и платежи не меняются, свои 2 диска не мешают
+	if _, err := st.CreateOrder(ctx, conv); err != nil {
+		t.Fatalf("edit after convert: %v", err)
+	}
+	if o, _ = st.Order(ctx, id); o.Status != "assembling" || o.Paid != 2400 || left() != 1 {
+		t.Fatalf("after edit: %+v left %d", o, left())
+	}
+	conv.Preorder = true
+	if _, err := st.CreateOrder(ctx, conv); !errors.Is(err, store.ErrStatusTransition) {
+		t.Fatalf("order back to preorder: %v", err)
 	}
 	// отменённый предзаказ можно вернуть в предзаказ
 	n2, _ := st.CreateOrder(ctx, store.NewOrder{OrderedOn: day, Delivery: "pickup", Preorder: true, Comment: "x"})
@@ -601,5 +609,84 @@ func TestPreorder(t *testing.T) {
 	}
 	if o, _ = st.Order(ctx, id2); o.Comment != "" {
 		t.Fatalf("comment not cleared: %q", o.Comment)
+	}
+}
+
+func TestEditPaymentsRefunds(t *testing.T) {
+	st, pool := testStore(t)
+	ctx := context.Background()
+	day := time.Date(2026, 11, 21, 0, 0, 0, 0, time.UTC)
+	left := func(lot int) int {
+		l, _ := st.Lot(ctx, lot)
+		return l.QtyLeft
+	}
+	// лот 1: выпущено 6, заказ №5 (id 1, сумма 1600) держит 2 → остаток 4
+	edit := store.NewOrder{CustomerID: 2, OrderedOn: time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC), Delivery: "yandex",
+		Amount: 2500, ReplaceID: 1, Comment: "доп. диск", Items: []store.NewItem{{LotID: 1, Qty: 6}}}
+	if _, err := st.CreateOrder(ctx, edit); err != nil { // 4 свободных + 2 своих
+		t.Fatalf("edit within own stock: %v", err)
+	}
+	edit.Items[0].Qty = 7
+	var noStock *store.ErrNoStock
+	if _, err := st.CreateOrder(ctx, edit); !errors.As(err, &noStock) {
+		t.Fatalf("edit over stock: %v", err)
+	}
+	o, _ := st.Order(ctx, 1)
+	if n := *o.Number; n != 5 || o.Status != "shipped" || o.Amount != 2500 || o.Paid != 0 || left(1) != 0 || o.Comment != "доп. диск" {
+		t.Fatalf("edited: %+v left %d", o, left(1))
+	}
+	// оплата частями, переплата и возврат больше оплаченного запрещены
+	if err := st.AddPayment(ctx, 1, day, "1000"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddPayment(ctx, 1, day, "1600"); !errors.Is(err, store.ErrOverpay) {
+		t.Fatalf("overpay: %v", err)
+	}
+	if err := st.AddPayment(ctx, 1, day, "1499.50"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddPayment(ctx, 1, day, "-2600"); !errors.Is(err, store.ErrOverRefund) {
+		t.Fatalf("over refund: %v", err)
+	}
+	if err := st.AddPayment(ctx, 1, day.AddDate(0, 0, 1), "-500"); err != nil {
+		t.Fatal(err)
+	}
+	if o, _ = st.Order(ctx, 1); o.Paid != 1999.5 || len(o.Payments) != 3 || o.Payments[2].Amount != -500 {
+		t.Fatalf("payments: %+v", o)
+	}
+	var dir string
+	var amount float64
+	if err := pool.QueryRow(ctx, `SELECT direction::text, amount::float8 FROM v_cashflow WHERE comment = 'Возврат по заказу №5'`).
+		Scan(&dir, &amount); err != nil || dir != "out" || amount != 500 {
+		t.Fatalf("refund in cashflow: %v %s %v", err, dir, amount)
+	}
+	if err := st.DeletePayment(ctx, 1, o.Payments[2].ID); err != nil {
+		t.Fatal(err)
+	}
+	// отмена с возвратом: остаток вернулся, по ОДДС заказ в ноль
+	if err := st.CancelOrder(ctx, 1, true, day); err != nil {
+		t.Fatal(err)
+	}
+	var net float64
+	_ = pool.QueryRow(ctx, `SELECT sum(signed_amount)::float8 FROM v_cashflow WHERE order_id = 1`).Scan(&net)
+	if o, _ = st.Order(ctx, 1); o.Status != "cancelled" || o.Paid != 0 || net != 0 || left(1) != 6 {
+		t.Fatalf("cancel+refund: %+v net %v left %d", o, net, left(1))
+	}
+	// из отмены не вернуть, если диски ушли
+	if _, err := st.CreateOrder(ctx, store.NewOrder{OrderedOn: day, Delivery: "pickup", Amount: 100,
+		Items: []store.NewItem{{LotID: 1, Qty: 2}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetStatus(ctx, 1, "assembling"); !errors.As(err, &noStock) {
+		t.Fatalf("uncancel over stock: %v", err)
+	}
+	if _, err := st.CreateOrder(ctx, edit); !errors.Is(err, store.ErrNotEditable) {
+		t.Fatalf("edit cancelled: %v", err)
+	}
+	if err := st.DeleteOrder(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Order(ctx, 1); err == nil {
+		t.Fatal("order must be gone")
 	}
 }

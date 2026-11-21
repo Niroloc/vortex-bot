@@ -51,11 +51,12 @@ type NewOrder struct {
 	Comment         string
 	// Preorder — предзаказ: без суммы и оплаты, остаток не проверяется и не уменьшается, позиции необязательны.
 	Preorder bool
-	// ReplaceID — оформить существующий предзаказ: тот же номер, позиции и поля заменяются.
+	// ReplaceID — изменить существующий заказ: номер и платежи сохраняются, позиции и поля заменяются.
+	// Статус остаётся прежним; предзаказ с Preorder = false оформляется в обычный заказ (Paid — оплачен сразу).
 	ReplaceID int
 }
 
-var ErrNotPreorder = errors.New("заказ уже не предзаказ — возможно, его оформили или отменили")
+var ErrNotEditable = errors.New("заказ отменён или удалён — изменить нельзя")
 
 // ErrNoStock — в лоте не хватает дисков.
 type ErrNoStock struct {
@@ -137,14 +138,27 @@ func (s *Store) CreateOrder(ctx context.Context, o NewOrder) (number int, err er
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('orders'))`); err != nil {
 			return err
 		}
+		oldStatus, own := "", map[int]int{} // own — позиции изменяемого заказа, уже вычтенные из остатка
 		if o.ReplaceID != 0 {
-			var ok bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM orders WHERE id = $1 AND status = 'preorder')`,
-				o.ReplaceID).Scan(&ok); err != nil {
+			err := tx.QueryRow(ctx, `SELECT status::text FROM orders WHERE id = $1`, o.ReplaceID).Scan(&oldStatus)
+			if errors.Is(err, pgx.ErrNoRows) || oldStatus == "cancelled" {
+				return ErrNotEditable
+			}
+			if err != nil {
 				return err
 			}
-			if !ok {
-				return ErrNotPreorder
+			if o.Preorder && oldStatus != "preorder" {
+				return ErrStatusTransition
+			}
+			if oldStatus != "preorder" {
+				rows, err := tx.Query(ctx, `SELECT lot_id, qty FROM order_items WHERE order_id = $1`, o.ReplaceID)
+				if err != nil {
+					return err
+				}
+				var lot, qty int
+				if _, err := pgx.ForEachRow(rows, []any{&lot, &qty}, func() error { own[lot] += qty; return nil }); err != nil {
+					return err
+				}
 			}
 		}
 		want := map[int]int{}
@@ -159,7 +173,7 @@ func (s *Store) CreateOrder(ctx context.Context, o NewOrder) (number int, err er
 			if err != nil {
 				return fmt.Errorf("лот %d: %w", lotID, err)
 			}
-			if l.QtyLeft < qty {
+			if l.QtyLeft += own[lotID]; l.QtyLeft < qty {
 				return &ErrNoStock{Lot: l, Want: qty}
 			}
 		}
@@ -179,6 +193,8 @@ func (s *Store) CreateOrder(ctx context.Context, o NewOrder) (number int, err er
 		switch {
 		case o.Preorder:
 			status, amount, o.Paid = "preorder", nil, false
+		case oldStatus != "" && oldStatus != "preorder": // правка заказа: статус и платежи не трогаем
+			status, o.Paid = oldStatus, false
 		case o.Paid || o.Amount == 0:
 			status = "assembling"
 		}
@@ -187,12 +203,9 @@ func (s *Store) CreateOrder(ctx context.Context, o NewOrder) (number int, err er
 			err := tx.QueryRow(ctx, `
 				UPDATE orders SET customer_id = $2, ordered_on = $3, status = $4, delivery_method = $5,
 				                  amount = $6, comment = $7
-				WHERE id = $1 AND status = 'preorder' RETURNING id, number`,
+				WHERE id = $1 RETURNING id, number`,
 				o.ReplaceID, customerID, o.OrderedOn, status, o.Delivery, amount, noteArg(o.Comment),
 			).Scan(&orderID, &number)
-			if errors.Is(err, pgx.ErrNoRows) {
-				return ErrNotPreorder
-			}
 			if err != nil {
 				return err
 			}

@@ -18,9 +18,17 @@ import (
 // Сценарий «Новый заказ»: одно сообщение-карточка, которое правится на месте.
 
 func draftTitle(d *order.Draft) string {
+	number := ""
+	if d.ReplaceNumber != nil {
+		number = fmt.Sprintf(" №%d", *d.ReplaceNumber)
+	}
 	switch {
-	case d.ReplaceNumber != nil:
-		return fmt.Sprintf("📝 Оформление предзаказа №%d", *d.ReplaceNumber)
+	case d.Converting():
+		return "📝 Оформление предзаказа" + number
+	case d.ReplaceID != 0 && d.Preorder:
+		return "✏️ Изменение предзаказа" + number
+	case d.ReplaceID != 0:
+		return "✏️ Изменение заказа" + number
 	case d.Preorder:
 		return "🕐 Новый предзаказ"
 	}
@@ -118,7 +126,11 @@ func (a *App) onOrderCallback(ctx context.Context, s *session, cq *models.Callba
 	case "unpend":
 		d.CancelInput()
 	case "cancel":
-		a.edit(ctx, s.chatID, s.cardID, d.Text("✖️ Заказ отменён"), nil)
+		if d.ReplaceID != 0 {
+			a.renderOrderCard(ctx, s.chatID, s.cardID, d.ReplaceID, "Изменения не сохранены")
+		} else {
+			a.edit(ctx, s.chatID, s.cardID, d.Text("✖️ Заказ отменён"), nil)
+		}
 		s.draft = nil
 		return
 	case "save":
@@ -137,12 +149,15 @@ func (a *App) saveOrder(ctx context.Context, s *session) {
 	}
 	o := d.ToNewOrder()
 	o.OrderedOn = time.Now().In(a.loc)
+	if d.OrderedOn != nil {
+		o.OrderedOn = *d.OrderedOn
+	}
 	number, err := a.store.CreateOrder(ctx, o)
 	var noStock *store.ErrNoStock
 	switch {
 	case errors.As(err, &noStock):
 		d.Notice = "⚠️ " + noStock.Error()
-	case errors.Is(err, store.ErrNotPreorder):
+	case errors.Is(err, store.ErrNotEditable), errors.Is(err, store.ErrStatusTransition):
 		d.Notice = "⚠️ " + err.Error()
 	case err != nil:
 		slog.Error("create order", "err", err)
@@ -152,8 +167,15 @@ func (a *App) saveOrder(ctx context.Context, s *session) {
 		switch {
 		case d.Preorder:
 			done = fmt.Sprintf("✅ Предзаказ №%d сохранён", number)
-		case d.ReplaceID != 0:
+		case d.Converting():
 			done = fmt.Sprintf("✅ Предзаказ №%d оформлен как заказ", number)
+		case d.ReplaceID != 0:
+			done = "✅ Изменения сохранены"
+		}
+		if d.ReplaceID != 0 { // черновик превращается в обновлённую карточку заказа
+			a.renderOrderCard(ctx, s.chatID, s.cardID, d.ReplaceID, done)
+			s.draft = nil
+			return
 		}
 		a.edit(ctx, s.chatID, s.cardID, d.Text(done), nil)
 		s.draft = nil
@@ -201,7 +223,7 @@ func cardKeyboard(d *order.Draft) *models.InlineKeyboardMarkup {
 		paid = "💳 Оплачен ✓"
 	}
 	options := []models.InlineKeyboardButton{cb("🚚 "+order.DeliveryLabel(d.Delivery), "dlv")}
-	if !d.Preorder {
+	if d.PaidToggle() {
 		options = append(options, cb(paid, "paid"))
 	}
 	pre := []models.InlineKeyboardButton{cb("💬 Комментарий", "comment")}

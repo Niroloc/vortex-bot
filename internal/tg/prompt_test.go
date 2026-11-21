@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 )
 
 func TestPromptChain(t *testing.T) {
@@ -37,5 +38,22 @@ func TestPromptChain(t *testing.T) {
 		if rendered[i] != want[i] {
 			t.Errorf("render %d = %q, want %q", i, rendered[i], want[i])
 		}
+	}
+}
+
+func TestParseMoneyDate(t *testing.T) {
+	now := time.Date(2026, 11, 21, 15, 0, 0, 0, time.UTC)
+	dec, _, on, err := parseMoneyDate("1 500 20.11", now)
+	if err != nil || dec != "1500" || on.Day() != 20 {
+		t.Fatalf("%q %v %v", dec, on, err)
+	}
+	if dec, _, on, err = parseMoneyDate("1234,50", now); err != nil || dec != "1234.50" || on.Day() != 21 {
+		t.Fatalf("%q %v %v", dec, on, err)
+	}
+	if dec, _, _, err = parseMoneyDate("1 500", now); err != nil || dec != "1500" {
+		t.Fatalf("spaced amount: %q %v", dec, err)
+	}
+	if _, _, _, err = parseMoneyDate("0", now); err == nil {
+		t.Fatal("zero must fail")
 	}
 }
