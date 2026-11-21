@@ -193,8 +193,8 @@ func (s *Store) CreateOrder(ctx context.Context, o NewOrder) (number int, err er
 		switch {
 		case o.Preorder:
 			status, amount, o.Paid = "preorder", nil, false
-		case oldStatus != "" && oldStatus != "preorder": // правка заказа: статус и платежи не трогаем
-			status, o.Paid = oldStatus, false
+		case oldStatus != "" && oldStatus != "preorder": // правка заказа: статус прежний, оплата — по новой сумме
+			status = oldStatus
 		case o.Paid || o.Amount == 0:
 			status = "assembling"
 		}
@@ -230,13 +230,7 @@ func (s *Store) CreateOrder(ctx context.Context, o NewOrder) (number int, err er
 				return err
 			}
 		}
-		if o.Paid && o.Amount > 0 {
-			if _, err := tx.Exec(ctx, `INSERT INTO payments (order_id, paid_on, amount) VALUES ($1, $2, $3)`,
-				orderID, o.OrderedOn, o.Amount); err != nil {
-				return err
-			}
-		}
-		return nil
+		return syncPayments(ctx, tx, orderID)
 	})
 	return number, err
 }

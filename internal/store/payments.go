@@ -2,8 +2,6 @@ package store
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -16,11 +14,23 @@ type Payment struct {
 	Amount float64
 }
 
-var (
-	ErrNoPayments = errors.New("по предзаказу платежей нет — сначала оформите заказ")
-	ErrOverpay    = errors.New("платёж больше неоплаченного остатка")
-	ErrOverRefund = errors.New("вернуть можно не больше оплаченного")
-)
+// PaidStatuses — статусы, у которых заказ считается оплаченным: приход на всю сумму датой заказа.
+// «Ожидает оплаты» и «Предзаказ» денег не дают.
+var PaidStatuses = []string{"assembling", "waiting_customer", "shipped", "delivered"}
+
+// syncPayments приводит платежи неотменённого заказа к правилу: оплаченный статус — один приход
+// на сумму заказа датой заказа, иначе платежей нет. Отменённый заказ не трогаем: его платёж и возврат —
+// уже случившиеся движения денег.
+func syncPayments(ctx context.Context, tx pgx.Tx, orderID int) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM payments p USING orders o
+		WHERE p.order_id = $1 AND o.id = p.order_id AND o.status <> 'cancelled'`, orderID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO payments (order_id, paid_on, amount)
+		SELECT id, ordered_on, amount FROM orders
+		WHERE id = $1 AND status::text = ANY($2) AND amount > 0`, orderID, PaidStatuses)
+	return err
+}
 
 func (s *Store) Payments(ctx context.Context, orderID int) ([]Payment, error) {
 	rows, err := s.pool.Query(ctx, `SELECT id, paid_on, amount::float8 FROM payments
@@ -34,49 +44,7 @@ func (s *Store) Payments(ctx context.Context, orderID int) ([]Payment, error) {
 	})
 }
 
-// AddPayment вносит оплату (amount > 0) или возврат (amount < 0), amount — десятичная строка.
-// Оплата не больше неоплаченного остатка, возврат не больше оплаченного.
-// Полная оплата переводит «Ожидает оплаты» в «Собирается».
-func (s *Store) AddPayment(ctx context.Context, orderID int, on time.Time, amount string) error {
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if err := lockStock(ctx, tx); err != nil {
-			return err
-		}
-		var noAmount, overpay, overRefund bool
-		err := tx.QueryRow(ctx, `
-			SELECT amount IS NULL, $2::numeric > 0 AND paid + $2::numeric > amount, paid + $2::numeric < 0
-			FROM v_order_totals WHERE order_id = $1`, orderID, amount).Scan(&noAmount, &overpay, &overRefund)
-		switch {
-		case err != nil:
-			return fmt.Errorf("заказ %d: %w", orderID, err)
-		case noAmount:
-			return ErrNoPayments
-		case overpay:
-			return ErrOverpay
-		case overRefund:
-			return ErrOverRefund
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO payments (order_id, paid_on, amount) VALUES ($1, $2, $3::numeric)`,
-			orderID, on, amount); err != nil {
-			return err
-		}
-		_, err = tx.Exec(ctx, `UPDATE orders o SET status = 'assembling'
-			FROM v_order_totals t WHERE o.id = $1 AND t.order_id = o.id AND o.status = 'awaiting_payment' AND t.paid >= t.amount`,
-			orderID)
-		return err
-	})
-}
-
-// DeletePayment удаляет ошибочно внесённый платёж или возврат.
-func (s *Store) DeletePayment(ctx context.Context, orderID, paymentID int) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM payments WHERE id = $2 AND order_id = $1`, orderID, paymentID)
-	if err == nil && tag.RowsAffected() == 0 {
-		return pgx.ErrNoRows
-	}
-	return err
-}
-
-// CancelOrder отменяет заказ; refund — вернуть всё оплаченное датой on (запись появится в ОДДС).
+// CancelOrder отменяет заказ; refund — вернуть всё оплаченное датой on (в ОДДС — расход «Возврат по заказу»).
 func (s *Store) CancelOrder(ctx context.Context, id int, refund bool, on time.Time) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if err := lockStock(ctx, tx); err != nil {

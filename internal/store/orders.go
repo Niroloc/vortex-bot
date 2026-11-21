@@ -110,7 +110,13 @@ var ErrStatusTransition = errors.New("предзаказ оформляется 
 // SetStatus меняет статус. Отменить можно любой заказ; иначе заказ без суммы остаётся предзаказом,
 // а заказ с суммой не может стать предзаказом.
 // Возврат из «Отменён» снова вычитает диски — проверяем остаток.
+// Оплата следует за статусом (см. syncPayments).
 func (s *Store) SetStatus(ctx context.Context, id int, status string) error {
+	return s.SetStatusFrom(ctx, id, "", status)
+}
+
+// SetStatusFrom — SetStatus, только если текущий статус from (пусто — любой).
+func (s *Store) SetStatusFrom(ctx context.Context, id int, from, status string) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if err := lockStock(ctx, tx); err != nil {
 			return err
@@ -118,6 +124,9 @@ func (s *Store) SetStatus(ctx context.Context, id int, status string) error {
 		var old string
 		if err := tx.QueryRow(ctx, `SELECT status::text FROM orders WHERE id = $1`, id).Scan(&old); err != nil {
 			return err
+		}
+		if from != "" && old != from {
+			return ErrStatusTransition
 		}
 		if old == "cancelled" && status != "cancelled" && status != "preorder" {
 			rows, err := tx.Query(ctx, `SELECT `+lotColumns+`, oi.qty FROM order_items oi JOIN v_stock USING (lot_id)
@@ -138,10 +147,13 @@ func (s *Store) SetStatus(ctx context.Context, id int, status string) error {
 		}
 		tag, err := tx.Exec(ctx, `UPDATE orders SET status = $2::order_status
 			WHERE id = $1 AND ($2::order_status = 'cancelled' OR ($2::order_status = 'preorder') = (amount IS NULL))`, id, status)
-		if err == nil && tag.RowsAffected() == 0 {
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
 			return ErrStatusTransition
 		}
-		return err
+		return syncPayments(ctx, tx, id)
 	})
 }
 
@@ -161,24 +173,13 @@ func (s *Store) SetTrack(ctx context.Context, id int, track string) error {
 	return err
 }
 
-// MarkPaid вносит платёж на неоплаченный остаток; «Ожидает оплаты» переходит в «Собирается».
-func (s *Store) MarkPaid(ctx context.Context, id int, on time.Time) error {
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('orders'))`); err != nil {
-			return err
-		}
-		tag, err := tx.Exec(ctx, `
-			INSERT INTO payments (order_id, paid_on, amount)
-			SELECT order_id, $2, amount - paid FROM v_order_totals WHERE order_id = $1 AND amount > paid`, id, on)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() == 0 {
-			return ErrNothingToPay
-		}
-		_, err = tx.Exec(ctx, `UPDATE orders SET status = 'assembling' WHERE id = $1 AND status = 'awaiting_payment'`, id)
-		return err
-	})
+// MarkPaid — «Ожидает оплаты» → «Собирается»: появляется приход на сумму заказа датой заказа.
+func (s *Store) MarkPaid(ctx context.Context, id int) error {
+	err := s.SetStatusFrom(ctx, id, "awaiting_payment", "assembling")
+	if errors.Is(err, ErrStatusTransition) {
+		return ErrNothingToPay
+	}
+	return err
 }
 
 // Rows выполняет запрос отчёта и возвращает строки как есть; типы задаются приведением в SQL.

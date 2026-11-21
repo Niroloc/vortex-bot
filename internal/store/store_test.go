@@ -171,10 +171,10 @@ func TestOrderLifecycle(t *testing.T) {
 		t.Errorf("OpenOrders: %+v (shipped seed order must be excluded)", open)
 	}
 
-	if err := st.MarkPaid(ctx, id, day); err != nil {
+	if err := st.MarkPaid(ctx, id); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.MarkPaid(ctx, id, day); !errors.Is(err, store.ErrNothingToPay) {
+	if err := st.MarkPaid(ctx, id); !errors.Is(err, store.ErrNothingToPay) {
 		t.Errorf("second MarkPaid = %v", err)
 	}
 	if err := st.SetTrack(ctx, id, "  YA123 "); err != nil {
@@ -263,15 +263,18 @@ func TestProfitDaily(t *testing.T) {
 	if v := profitOn("2026-11-01"); v != 0 {
 		t.Errorf("unpaid order must not count, got %v", v)
 	}
-	if _, err := pool.Exec(ctx, `INSERT INTO payments (order_id, paid_on, amount) VALUES ($1, '2026-11-02', 400)`, id); err != nil {
+	// оплата — сменой статуса, в любой день: деньги и прибыль — датой заказа (себестоимость INTRO BLUE — 100)
+	if err := st.SetStatus(ctx, id, "shipped"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.MarkPaid(ctx, id, time.Date(2026, 11, 5, 0, 0, 0, 0, time.UTC)); err != nil {
+	if v := profitOn("2026-11-01"); v != 900 {
+		t.Errorf("paid order on order date: %v", v)
+	}
+	if err := st.SetStatus(ctx, id, "awaiting_payment"); err != nil {
 		t.Fatal(err)
 	}
-	// себестоимость INTRO BLUE — 100
-	if v2, v5 := profitOn("2026-11-02"), profitOn("2026-11-05"); v2 != 0 || v5 != 900 {
-		t.Errorf("partial payment must not count, full payment day must: 02.11=%v 05.11=%v", v2, v5)
+	if v := profitOn("2026-11-01"); v != 0 {
+		t.Errorf("back to awaiting payment must drop income: %v", v)
 	}
 }
 
@@ -632,49 +635,37 @@ func TestEditPaymentsRefunds(t *testing.T) {
 		t.Fatalf("edit over stock: %v", err)
 	}
 	o, _ := st.Order(ctx, 1)
-	if n := *o.Number; n != 5 || o.Status != "shipped" || o.Amount != 2500 || o.Paid != 0 || left(1) != 0 || o.Comment != "доп. диск" {
+	if n := *o.Number; n != 5 || o.Status != "shipped" || o.Amount != 2500 || left(1) != 0 || o.Comment != "доп. диск" {
 		t.Fatalf("edited: %+v left %d", o, left(1))
 	}
-	// оплата частями, переплата и возврат больше оплаченного запрещены
-	if err := st.AddPayment(ctx, 1, day, "1000"); err != nil {
+	// статус «Отправлен» — приход на всю сумму датой заказа; правка суммы пересчитывает приход
+	if o.Paid != 2500 || len(o.Payments) != 1 || !o.Payments[0].On.Equal(o.OrderedOn) {
+		t.Fatalf("paid by status: %+v", o)
+	}
+	edit.Amount, edit.Items[0].Qty = 1800, 2
+	if _, err := st.CreateOrder(ctx, edit); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.AddPayment(ctx, 1, day, "1600"); !errors.Is(err, store.ErrOverpay) {
-		t.Fatalf("overpay: %v", err)
-	}
-	if err := st.AddPayment(ctx, 1, day, "1499.50"); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.AddPayment(ctx, 1, day, "-2600"); !errors.Is(err, store.ErrOverRefund) {
-		t.Fatalf("over refund: %v", err)
-	}
-	if err := st.AddPayment(ctx, 1, day.AddDate(0, 0, 1), "-500"); err != nil {
-		t.Fatal(err)
-	}
-	if o, _ = st.Order(ctx, 1); o.Paid != 1999.5 || len(o.Payments) != 3 || o.Payments[2].Amount != -500 {
-		t.Fatalf("payments: %+v", o)
-	}
-	var dir string
-	var amount float64
-	if err := pool.QueryRow(ctx, `SELECT direction::text, amount::float8 FROM v_cashflow WHERE comment = 'Возврат по заказу №5'`).
-		Scan(&dir, &amount); err != nil || dir != "out" || amount != 500 {
-		t.Fatalf("refund in cashflow: %v %s %v", err, dir, amount)
-	}
-	if err := st.DeletePayment(ctx, 1, o.Payments[2].ID); err != nil {
-		t.Fatal(err)
+	if o, _ = st.Order(ctx, 1); o.Paid != 1800 || len(o.Payments) != 1 || left(1) != 4 {
+		t.Fatalf("re-synced: %+v left %d", o, left(1))
 	}
 	// отмена с возвратом: остаток вернулся, по ОДДС заказ в ноль
 	if err := st.CancelOrder(ctx, 1, true, day); err != nil {
 		t.Fatal(err)
 	}
-	var net float64
+	var net, refund float64
+	var dir string
 	_ = pool.QueryRow(ctx, `SELECT sum(signed_amount)::float8 FROM v_cashflow WHERE order_id = 1`).Scan(&net)
+	if err := pool.QueryRow(ctx, `SELECT direction::text, amount::float8 FROM v_cashflow WHERE comment = 'Возврат по заказу №5'`).
+		Scan(&dir, &refund); err != nil || dir != "out" || refund != 1800 {
+		t.Fatalf("refund in cashflow: %v %s %v", err, dir, refund)
+	}
 	if o, _ = st.Order(ctx, 1); o.Status != "cancelled" || o.Paid != 0 || net != 0 || left(1) != 6 {
 		t.Fatalf("cancel+refund: %+v net %v left %d", o, net, left(1))
 	}
 	// из отмены не вернуть, если диски ушли
 	if _, err := st.CreateOrder(ctx, store.NewOrder{OrderedOn: day, Delivery: "pickup", Amount: 100,
-		Items: []store.NewItem{{LotID: 1, Qty: 2}}}); err != nil {
+		Items: []store.NewItem{{LotID: 1, Qty: 5}}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.SetStatus(ctx, 1, "assembling"); !errors.As(err, &noStock) {

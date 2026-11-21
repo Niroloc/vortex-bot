@@ -12,14 +12,14 @@ import (
 
 	"github.com/go-telegram/bot/models"
 
-	"github.com/Niroloc/vortex-bot/internal/input"
 	"github.com/Niroloc/vortex-bot/internal/order"
 	"github.com/Niroloc/vortex-bot/internal/store"
 )
 
 // Работа с сохранёнными заказами: список открытых, карточка, статус, оплата, трек.
-// Callback: «v:list», «v:<id>», «v:<id>:st:<статус>», «v:<id>:paid» (оплачено полностью сегодня),
-// «v:<id>:pay|refund» (сумма и дата), «v:<id>:pays», «v:<id>:paydel|paydelok:<платёж>», «v:<id>:cancel|cancelref»,
+// Деньги следуют за статусом: оплаченный статус — приход на сумму заказа датой заказа (store.syncPayments).
+// Callback: «v:list», «v:<id>», «v:<id>:st:<статус>», «v:<id>:paid» (ожидает оплаты → собирается),
+// «v:<id>:cancel|cancelref» (отмена; с возвратом — расход в ОДДС сегодня),
 // «v:<id>:del|delok», «v:<id>:track|comment», «v:<id>:edit|convert» — черновик правки / оформления предзаказа.
 
 const openOrdersLimit = 50
@@ -117,9 +117,6 @@ func orderCardText(o store.OrderDetail, notice string) string {
 		}
 		fmt.Fprintf(&b, "Платежи: %s\n", strings.Join(ps, "; "))
 	}
-	if !o.NoAmount && o.Paid > o.Amount {
-		fmt.Fprintf(&b, "⚠️ Переплата %s — оформите возврат\n", order.Rub(o.Paid-o.Amount))
-	}
 	fmt.Fprintf(&b, "\nСтатус: %s\n", order.StatusLabel(o.Status))
 	if notice != "" {
 		fmt.Fprintf(&b, "\n%s\n", notice)
@@ -156,26 +153,15 @@ func orderCardKeyboard(o store.OrderDetail) *models.InlineKeyboardMarkup {
 	if o.IsPreorder() {
 		rows = append([][]models.InlineKeyboardButton{{viewCb("📝 Оформить заказ", o.ID, "convert")}}, rows...)
 	}
-	var money []models.InlineKeyboardButton
-	if !o.NoAmount && o.Paid < o.Amount && o.Status != "cancelled" {
-		money = append(money, viewCb("💳 Оплачено полностью", o.ID, "paid"), viewCb("💳 Платёж", o.ID, "pay"))
-	}
-	if o.Paid > 0 {
-		money = append(money, viewCb("↩️ Возврат", o.ID, "refund"))
-	}
-	if money != nil {
-		rows = append(rows, money)
+	if o.Status == "awaiting_payment" {
+		rows = append([][]models.InlineKeyboardButton{{viewCb("💳 Оплачен", o.ID, "paid")}}, rows...)
 	}
 	actions := []models.InlineKeyboardButton{viewCb("🔢 Трек", o.ID, "track"), viewCb("💬 Комментарий", o.ID, "comment")}
 	if o.Status != "cancelled" {
 		actions = append([]models.InlineKeyboardButton{viewCb("✏️ Изменить", o.ID, "edit")}, actions...)
 	}
 	rows = append(rows, actions)
-	more := []models.InlineKeyboardButton{viewCb("🗑 Удалить", o.ID, "del")}
-	if len(o.Payments) > 0 {
-		more = append([]models.InlineKeyboardButton{viewCb("🧾 Платежи", o.ID, "pays")}, more...)
-	}
-	rows = append(rows, more, []models.InlineKeyboardButton{{Text: "← Открытые заказы", CallbackData: "v:list"}})
+	rows = append(rows, []models.InlineKeyboardButton{viewCb("🗑 Удалить", o.ID, "del")}, []models.InlineKeyboardButton{{Text: "← Открытые заказы", CallbackData: "v:list"}})
 	return &models.InlineKeyboardMarkup{InlineKeyboard: rows}
 }
 
@@ -185,7 +171,7 @@ func (a *App) renderOrderCard(ctx context.Context, chatID int64, msgID, id int, 
 }
 
 // renderOrderScreen — карточка заказа или её экран-подтверждение: «cancel» (вернуть ли деньги), «del»,
-// «pays» (платежи с удалением), «paydel:<id платежа>».
+// без них — сама карточка.
 func (a *App) renderOrderScreen(ctx context.Context, chatID int64, msgID, id int, screen, notice string) {
 	o, err := a.store.Order(ctx, id)
 	if err != nil {
@@ -199,8 +185,7 @@ func (a *App) renderOrderScreen(ctx context.Context, chatID int64, msgID, id int
 	}
 	back := []models.InlineKeyboardButton{viewCb("← К заказу", o.ID, "")}
 	text, kb := orderCardText(o, notice), orderCardKeyboard(o)
-	screenCmd, arg, _ := strings.Cut(screen, ":")
-	switch screenCmd {
+	switch screen {
 	case "cancel":
 		text += fmt.Sprintf("\nОтменить заказ? Диски вернутся в остаток. Оплачено %s — вернуть клиенту?\n"+
 			"Возврат сегодняшней датой появится в ОДДС расходом «Возврат по заказу».", order.Rub(o.Paid))
@@ -215,25 +200,6 @@ func (a *App) renderOrderScreen(ctx context.Context, chatID int64, msgID, id int
 		kb = &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{
 			{viewCb("Да, удалить", o.ID, "delok")}, back,
 		}}
-	case "pays", "paydel":
-		var rows [][]models.InlineKeyboardButton
-		for _, p := range o.Payments {
-			if screenCmd == "paydel" && strconv.Itoa(p.ID) == arg {
-				text += "\nУдалить платёж " + paymentLine(p) + "? Он пропадёт из ОДДС. Ошибочный платёж удаляют, " +
-					"а настоящий возврат денег оформляют кнопкой «↩️ Возврат»."
-				rows = [][]models.InlineKeyboardButton{
-					{viewCb("Да, удалить платёж", o.ID, fmt.Sprintf("paydelok:%d", p.ID))},
-					{viewCb("Нет", o.ID, "pays")},
-				}
-				break
-			}
-			rows = append(rows, []models.InlineKeyboardButton{viewCb("✕ "+paymentLine(p), o.ID, fmt.Sprintf("paydel:%d", p.ID))})
-		}
-		if screenCmd == "pays" {
-			text += "\nНажмите на платёж, чтобы удалить ошибочный."
-			rows = append(rows, back)
-		}
-		kb = &models.InlineKeyboardMarkup{InlineKeyboard: rows}
 	}
 	if msgID == 0 {
 		a.send(ctx, chatID, text, kb)
@@ -244,33 +210,6 @@ func (a *App) renderOrderScreen(ctx context.Context, chatID int64, msgID, id int
 
 func (a *App) sendOrderCard(ctx context.Context, chatID int64, id int) {
 	a.renderOrderCard(ctx, chatID, 0, id, "")
-}
-
-// parseMoneyDate разбирает «1500» или «1500 20.11»: сумма и необязательная дата (по умолчанию сегодня).
-func parseMoneyDate(text string, now time.Time) (dec string, v float64, on time.Time, err error) {
-	on = input.Day(now)
-	f := strings.Fields(text)
-	if len(f) > 1 && strings.Contains(f[len(f)-1], ".") && !strings.Contains(f[len(f)-1], ",") {
-		if on, err = input.Date(f[len(f)-1], now); err != nil {
-			return "", 0, on, err
-		}
-		f = f[:len(f)-1]
-	}
-	if dec, v, err = input.Money(strings.Join(f, "")); err == nil && v == 0 {
-		err = errors.New("сумма должна быть больше нуля")
-	}
-	return dec, v, on, err
-}
-
-func paymentError(err error) error {
-	switch {
-	case errors.Is(err, store.ErrOverpay), errors.Is(err, store.ErrOverRefund), errors.Is(err, store.ErrNoPayments):
-		return err
-	case err != nil:
-		slog.Error("payment", "err", err)
-		return errors.New("не удалось сохранить, подробности в логах")
-	}
-	return nil
 }
 
 func (a *App) onViewCallback(ctx context.Context, s *session, cq *models.CallbackQuery) {
@@ -298,20 +237,9 @@ func (a *App) onViewCallback(ctx context.Context, s *session, cq *models.Callbac
 	render := func(ctx context.Context, notice string) { a.renderOrderCard(ctx, chatID, msgID, id, notice) }
 	notice := ""
 	switch cmd {
-	case "cancel", "del", "pays":
+	case "cancel", "del":
 		a.renderOrderScreen(ctx, chatID, msgID, id, cmd, "")
 		return
-	case "paydel":
-		a.renderOrderScreen(ctx, chatID, msgID, id, "paydel:"+arg, "")
-		return
-	case "paydelok":
-		pid, _ := strconv.Atoi(arg)
-		if err := a.store.DeletePayment(ctx, id, pid); err != nil {
-			slog.Error("delete payment", "err", err)
-			notice = "⚠️ Не удалось удалить платёж"
-		} else {
-			notice = "🗑 Платёж удалён"
-		}
 	case "delok":
 		if err := a.store.DeleteOrder(ctx, id); err != nil {
 			slog.Error("delete order", "err", err)
@@ -339,47 +267,19 @@ func (a *App) onViewCallback(ctx context.Context, s *session, cq *models.Callbac
 			slog.Error("set status", "err", err)
 			notice = "⚠️ Не удалось сменить статус"
 		case arg == "cancelled":
-			notice = "Диски вернулись в остаток. Деньги клиенту не возвращались — если нужно, «↩️ Возврат»."
+			notice = "Диски вернулись в остаток, деньги клиенту не возвращались."
 		}
 	case "paid":
-		err := a.store.MarkPaid(ctx, id, now)
+		err := a.store.MarkPaid(ctx, id)
 		switch {
 		case errors.Is(err, store.ErrNothingToPay):
-			notice = "Заказ уже оплачен"
+			notice = "Заказ уже не ждёт оплаты"
 		case err != nil:
 			slog.Error("mark paid", "err", err)
 			notice = "⚠️ Не удалось отметить оплату"
 		default:
-			notice = "💳 Оплата внесена сегодняшней датой"
+			notice = "💳 Оплачен: приход на сумму заказа датой заказа, статус «Собирается»"
 		}
-	case "pay":
-		a.ask(ctx, s, &prompt{question: "Сумма платежа и, если не сегодня, дата: «1500» или «1500 20.11»", render: render,
-			apply: func(ctx context.Context, text string) (string, error) {
-				dec, _, on, err := parseMoneyDate(text, time.Now().In(a.loc))
-				if err != nil {
-					return "", err
-				}
-				return "💳 Платёж внесён", paymentError(a.store.AddPayment(ctx, id, on, dec))
-			}})
-		return
-	case "refund":
-		a.ask(ctx, s, &prompt{question: "Сколько вернуть клиенту и, если не сегодня, дата: «500» или «500 20.11»; " +
-			"«все» — всё оплаченное. Возврат появится в ОДДС расходом", render: render,
-			apply: func(ctx context.Context, text string) (string, error) {
-				if f := strings.Fields(text); len(f) > 0 && strings.EqualFold(f[0], "все") {
-					o, err := a.store.Order(ctx, id)
-					if err != nil {
-						return "", paymentError(err)
-					}
-					text = strings.Replace(text, f[0], strconv.FormatFloat(o.Paid, 'f', 2, 64), 1)
-				}
-				dec, _, on, err := parseMoneyDate(text, time.Now().In(a.loc))
-				if err != nil {
-					return "", err
-				}
-				return "↩️ Возврат записан", paymentError(a.store.AddPayment(ctx, id, on, "-"+dec))
-			}})
-		return
 	case "edit", "convert":
 		a.editOrder(ctx, s, chatID, id, cmd == "convert")
 		return
@@ -475,8 +375,7 @@ func (a *App) editOrder(ctx context.Context, s *session, chatID int64, id int, c
 	case o.IsPreorder():
 		d.Notice = "Правка предзаказа."
 	default:
-		d.Notice = fmt.Sprintf("Правка заказа: статус и платежи (%s) не меняются. Если сумма станет меньше оплаченного — "+
-			"оформите возврат в карточке.", order.Rub(o.Paid))
+		d.Notice = "Правка заказа: номер, дата и статус сохраняются; если заказ оплачен, приход пересчитается по новой сумме."
 	}
 	if len(missing) > 0 {
 		d.Notice += "\n⚠️ Не хватает на складе:\n" + strings.Join(missing, "\n")
