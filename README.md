@@ -16,6 +16,10 @@ cp .env.example .env   # заполнить BOT_TOKEN, ADMIN_IDS, POSTGRES_PASSW
 docker compose up -d --build
 ```
 
+База на машине доступна только с localhost на порту `POSTGRES_HOST_PORT` (по умолчанию 5433 — 5432 занят
+Postgres immich); бот и pgweb ходят к ней по сети compose. Импорт с машины:
+`DATABASE_URL=postgresql://vortex:…@127.0.0.1:5433/vortex python import_xlsx.py Vortex.xlsx`.
+
 Локально без контейнера для бота:
 
 ```bash
