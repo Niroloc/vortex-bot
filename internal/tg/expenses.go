@@ -70,21 +70,34 @@ func expenseKeyboard(d *expense.Draft) *models.InlineKeyboardMarkup {
 	if d.Amount != "" {
 		amount = "💰 " + order.Rub(d.AmountV)
 	}
-	var types []models.InlineKeyboardButton
-	for _, ac := range expense.Activities {
-		label := ac.Label
-		if ac.Code == d.Activity {
-			label = "✓ " + label
-		}
-		types = append(types, ecb(label, "act:"+ac.Code))
-	}
-	return &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{
+	rows := [][]models.InlineKeyboardButton{
 		{ecb("📅 Сегодня", "date:today"), ecb("Вчера", "date:yday"), ecb("Другая дата", "date")},
 		{ecb(amount, "amount"), ecb("💬 Комментарий", "comment")},
-		types,
-		{ecb("✅ Сохранить", "save"), ecb("✖️ Отмена", "cancel")},
-		{ecb("📜 Все расходы", "recent")},
-	}}
+	}
+	rows = append(rows, activityRows(d.Activity, func(code string) string { return "act:" + code })...)
+	return &models.InlineKeyboardMarkup{InlineKeyboard: append(rows,
+		[]models.InlineKeyboardButton{ecb("✅ Сохранить", "save"), ecb("✖️ Отмена", "cancel")},
+		[]models.InlineKeyboardButton{ecb("📜 Все расходы", "recent")},
+	)}
+}
+
+// activityRows — кнопки типов расхода по три в ряд, выбранный отмечен ✓; data — callback без «e:».
+func activityRows(current string, data func(code string) string) [][]models.InlineKeyboardButton {
+	var rows [][]models.InlineKeyboardButton
+	var row []models.InlineKeyboardButton
+	for _, ac := range expense.Activities {
+		label := ac.Label
+		if ac.Code == current {
+			label = "✓ " + label
+		}
+		if row = append(row, ecb(label, data(ac.Code))); len(row) == 3 {
+			rows, row = append(rows, row), nil
+		}
+	}
+	if row != nil {
+		rows = append(rows, row)
+	}
+	return rows
 }
 
 func (a *App) onExpenseCallback(ctx context.Context, s *session, cq *models.CallbackQuery) {
@@ -242,19 +255,10 @@ func (a *App) onExpenseItem(ctx context.Context, chatID int64, msgID int, cmd st
 		return
 	}
 	text := fmt.Sprintf("%s\nТип: %s — %s", expenseLine(t), expense.ActivityLabel(t.Activity), expense.ActivityHint(t.Activity))
-	var types []models.InlineKeyboardButton
-	for _, ac := range expense.Activities {
-		label := ac.Label
-		if ac.Code == t.Activity {
-			label = "✓ " + label
-		}
-		types = append(types, ecb(label, fmt.Sprintf("setact:%d:%d:%s", id, page, ac.Code)))
-	}
-	kb := [][]models.InlineKeyboardButton{
-		types,
-		{ecb("🗑 Удалить", fmt.Sprintf("del:%d:%d", id, page))},
-		{ecb("← К списку", fmt.Sprintf("list:%d", page))},
-	}
+	kb := append(activityRows(t.Activity, func(code string) string { return fmt.Sprintf("setact:%d:%d:%s", id, page, code) }),
+		[]models.InlineKeyboardButton{ecb("🗑 Удалить", fmt.Sprintf("del:%d:%d", id, page))},
+		[]models.InlineKeyboardButton{ecb("← К списку", fmt.Sprintf("list:%d", page))},
+	)
 	if cmd == "del" {
 		text += "\n\nТочно удалить? Запись пропадёт из ОДДС и ОПиУ."
 		kb = [][]models.InlineKeyboardButton{{

@@ -721,3 +721,43 @@ func TestReadOnlyRole(t *testing.T) {
 		t.Fatal("empty password must disable login")
 	}
 }
+
+func TestMarketingRnD(t *testing.T) {
+	st, pool := testStore(t)
+	ctx := context.Background()
+	day := time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC) // в этот день в сиде оплаченный заказ №5
+	pnl := func() (op, mk, rnd, net float64) {
+		if err := pool.QueryRow(ctx, `SELECT operating_profit::float8, marketing::float8, rnd::float8, net_profit::float8
+			FROM v_pnl_monthly WHERE month = '2026-10-01'`).Scan(&op, &mk, &rnd, &net); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	daily := func() (v float64) {
+		_ = pool.QueryRow(ctx, `SELECT COALESCE(sum(profit), 0)::float8 FROM v_profit_daily WHERE day = $1`, day).Scan(&v)
+		return v
+	}
+	op0, _, _, net0 := pnl()
+	d0 := daily()
+	for _, tx := range []store.NewCashTx{
+		{On: day, Direction: "out", Activity: "marketing", Amount: "1000", Comment: "реклама у блогера"},
+		{On: day, Direction: "out", Activity: "rnd", Amount: "700", Comment: "пробы материала"},
+		{On: day, Direction: "in", Activity: "rnd", Amount: "200", Comment: "вернули за пробы"},
+	} {
+		if _, err := st.CreateCashTx(ctx, tx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	op, mk, rnd, net := pnl()
+	if op != op0 || mk != 1000 || rnd != 500 || net != net0-1500 || net != op-1500 {
+		t.Fatalf("pnl: op %v→%v marketing %v rnd %v net %v→%v", op0, op, mk, rnd, net0, net)
+	}
+	if d := daily(); d != d0-1500 {
+		t.Fatalf("daily profit %v → %v", d0, d)
+	}
+	var bal float64
+	_ = pool.QueryRow(ctx, `SELECT sum(signed_amount)::float8 FROM v_cashflow WHERE activity IN ('marketing', 'rnd')`).Scan(&bal)
+	if bal != -1500 {
+		t.Fatalf("cashflow: %v", bal)
+	}
+}

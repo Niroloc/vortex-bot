@@ -53,7 +53,8 @@ var All = []Report{
 			{
 				Name: "ОПиУ по месяцам",
 				SQL: `SELECT month, revenue::float8, cogs::float8, gross_profit::float8, gifts::float8,
-						stock_losses::float8, opex::float8, other_income::float8, operating_profit::float8
+						stock_losses::float8, opex::float8, other_income::float8, operating_profit::float8,
+						marketing::float8, rnd::float8, net_profit::float8
 					FROM v_pnl_monthly WHERE month >= date_trunc('month', $1::date) AND month < $2
 					ORDER BY month`,
 				Columns: []Column{
@@ -66,8 +67,12 @@ var All = []Report{
 					{Title: "Операционные расходы", Format: Money, Sum: true, Width: 20},
 					{Title: "Прочие доходы", Format: Money, Sum: true},
 					{Title: "Операционная прибыль", Format: Money, Sum: true, Width: 20},
+					{Title: "Маркетинг", Format: Money, Sum: true},
+					{Title: "R&D", Format: Money, Sum: true},
+					{Title: "Прибыль после разовых", Format: Money, Sum: true, Width: 21},
 				},
-				Note: "Операционная прибыль до амортизации: вложения (пресс-форма и пр.) в ОПиУ не входят, см. лист «Вложения».",
+				Note: "Операционная прибыль — регулярная деятельность; маркетинг и R&D — разовые траты ниже неё. " +
+					"Всё до амортизации: вложения (пресс-форма и пр.) в ОПиУ не входят, см. лист «Вложения».",
 			},
 			{
 				Name: "Прибыль по заказам",
@@ -90,7 +95,7 @@ var All = []Report{
 			{
 				Name: "Прибыль по дням",
 				SQL: `SELECT day, revenue::float8, cogs::float8, gifts::float8, stock_losses::float8, opex::float8,
-						other_income::float8, profit::float8,
+						other_income::float8, marketing::float8, rnd::float8, profit::float8,
 						(sum(profit) OVER (ORDER BY day))::float8
 					FROM v_profit_daily WHERE day >= $1 AND day < $2
 					ORDER BY day`,
@@ -102,10 +107,12 @@ var All = []Report{
 					{Title: "Списания и недостачи", Format: Money, Sum: true, Width: 20},
 					{Title: "Операционные расходы", Format: Money, Sum: true, Width: 20},
 					{Title: "Прочие доходы", Format: Money, Sum: true},
+					{Title: "Маркетинг", Format: Money, Sum: true},
+					{Title: "R&D", Format: Money, Sum: true},
 					{Title: "Прибыль дня", Format: Money, Sum: true},
 					{Title: "Накопленная", Format: Money},
 				},
-				Note: "Заказ — в день полной оплаты, подарок — в день заказа. Только дни с движением; накопленная — с начала периода.",
+				Note: "Оплаченный заказ и подарок — датой заказа. Только дни с движением; накопленная — с начала периода.",
 			},
 			{
 				Name: "Вложения", AllTime: true,
