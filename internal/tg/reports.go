@@ -63,8 +63,9 @@ func (a *App) onReportCallback(ctx context.Context, cq *models.CallbackQuery) {
 		return
 	}
 	_, err = a.bot.SendDocument(ctx, &tgbot.SendDocumentParams{
-		ChatID:   msg.Chat.ID,
-		Document: &models.InputFileUpload{Filename: title + ".xlsx", Data: buf},
+		ChatID:      msg.Chat.ID,
+		Document:    &models.InputFileUpload{Filename: title + ".xlsx", Data: buf},
+		ReplyMarkup: a.menuMarkup(msg.Chat.ID, nil),
 	})
 	if err != nil {
 		slog.Error("send report", "err", err)

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"testing"
+
+	"github.com/go-telegram/bot/models"
 )
 
 func TestPromptChain(t *testing.T) {
@@ -37,5 +39,28 @@ func TestPromptChain(t *testing.T) {
 		if rendered[i] != want[i] {
 			t.Errorf("render %d = %q, want %q", i, rendered[i], want[i])
 		}
+	}
+}
+
+func TestMenuMarkup(t *testing.T) {
+	a := &App{admins: map[int64]bool{1: true}, sinceMenu: map[int64]int{}}
+	inline := &models.InlineKeyboardMarkup{}
+	if a.menuMarkup(1, inline) != inline {
+		t.Fatal("own keyboard must be kept")
+	}
+	if _, ok := a.sinceMenu[1]; ok {
+		t.Fatal("menu not sent yet since start: no counter")
+	}
+	if _, ok := a.menuMarkup(1, nil).(*models.ReplyKeyboardMarkup); !ok || a.sinceMenu[1] != 0 {
+		t.Fatal("plain message must carry the menu")
+	}
+	for range menuRefreshEvery {
+		a.menuMarkup(1, inline)
+	}
+	if a.sinceMenu[1] != menuRefreshEvery {
+		t.Fatalf("counter %d", a.sinceMenu[1])
+	}
+	if a.menuMarkup(2, nil) != nil {
+		t.Fatal("no menu for strangers")
 	}
 }

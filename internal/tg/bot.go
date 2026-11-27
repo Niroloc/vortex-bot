@@ -83,14 +83,22 @@ type App struct {
 	pickers  map[string]Picker
 	mu       sync.Mutex
 	sessions map[int64]*session
+	// sinceMenu — сколько сообщений бот отправил в чат после последнего с меню; нет ключа — меню ещё
+	// не отправлялось с запуска. Клиенты Telegram берут клавиатуру из последнего сообщения с ней,
+	// и если оно ушло далеко вверх, меню пропадает (особенно после перезапуска приложения).
+	sinceMenu map[int64]int
 }
+
+// menuRefreshEvery — через сколько сообщений бота меню отправляется заново при нажатии кнопки меню.
+const menuRefreshEvery = 10
 
 func New(token string, st *store.Store, admins []int64, loc *time.Location) (*App, error) {
 	a := &App{
-		store:    st,
-		loc:      loc,
-		admins:   map[int64]bool{},
-		sessions: map[int64]*session{},
+		store:     st,
+		loc:       loc,
+		admins:    map[int64]bool{},
+		sessions:  map[int64]*session{},
+		sinceMenu: map[int64]int{},
 		pickers: map[string]Picker{
 			pickCustomer:     customerPicker{st},
 			pickLot:          lotPicker{st},
@@ -113,7 +121,39 @@ func New(token string, st *store.Store, admins []int64, loc *time.Location) (*Ap
 }
 
 func (a *App) Start(ctx context.Context) {
+	// «/start» в списке команд — кнопка «Меню» у поля ввода вернёт клавиатуру одним нажатием
+	if _, err := a.bot.SetMyCommands(ctx, &tgbot.SetMyCommandsParams{Commands: []models.BotCommand{
+		{Command: "start", Description: "Показать меню"},
+	}}); err != nil {
+		slog.Warn("set commands", "err", err)
+	}
 	a.bot.Start(ctx)
+}
+
+// menuMarkup — меню, если сообщению не нужна своя клавиатура и чат свой; отмечает, что меню отправлено.
+func (a *App) menuMarkup(chatID int64, markup models.ReplyMarkup) models.ReplyMarkup {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if markup == nil && a.admins[chatID] {
+		a.sinceMenu[chatID] = 0
+		return mainMenu()
+	}
+	if _, isMenu := markup.(*models.ReplyKeyboardMarkup); isMenu {
+		a.sinceMenu[chatID] = 0
+	} else if n, ok := a.sinceMenu[chatID]; ok {
+		a.sinceMenu[chatID] = n + 1
+	}
+	return markup
+}
+
+// refreshMenu заново отправляет меню, если оно давно не приходило или ещё не отправлялось с запуска бота.
+func (a *App) refreshMenu(ctx context.Context, chatID int64) {
+	a.mu.Lock()
+	n, ok := a.sinceMenu[chatID]
+	a.mu.Unlock()
+	if !ok || n >= menuRefreshEvery {
+		a.send(ctx, chatID, "⌨️ Меню", mainMenu())
+	}
 }
 
 func (a *App) session(userID int64) *session {
@@ -183,6 +223,7 @@ func (a *App) onMessage(ctx context.Context, s *session, m *models.Message) {
 	switch text {
 	case menuOrder, menuOrders, menuStock, menuReports, menuCharts, menuBatches, menuExpense, menuClients:
 		s.prompt = nil
+		a.refreshMenu(ctx, m.Chat.ID)
 	}
 	switch {
 	case text == menuOrder:
@@ -201,6 +242,9 @@ func (a *App) onMessage(ctx context.Context, s *session, m *models.Message) {
 		a.sendCustomers(ctx, m.Chat.ID)
 	case text == menuExpense:
 		a.startExpense(ctx, s, m.Chat.ID)
+	case text == "/start" || strings.HasPrefix(text, "/start "):
+		s.prompt = nil
+		a.send(ctx, m.Chat.ID, "Выберите действие в меню", mainMenu())
 	case strings.HasPrefix(text, pickCommand):
 		a.deleteMessage(ctx, m)
 		kind, id, rest := parsePick(text)
@@ -261,7 +305,7 @@ func (a *App) showStock(ctx context.Context, chatID int64) {
 // --- обёртки над API: ошибки логируем, сценарии от них не ветвятся ---
 
 func (a *App) send(ctx context.Context, chatID int64, text string, markup models.ReplyMarkup) *models.Message {
-	m, err := a.bot.SendMessage(ctx, &tgbot.SendMessageParams{ChatID: chatID, Text: text, ReplyMarkup: markup})
+	m, err := a.bot.SendMessage(ctx, &tgbot.SendMessageParams{ChatID: chatID, Text: text, ReplyMarkup: a.menuMarkup(chatID, markup)})
 	if err != nil {
 		slog.Error("send message", "err", err)
 	}

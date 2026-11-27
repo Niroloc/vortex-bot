@@ -60,9 +60,10 @@ func (a *App) onChartCallback(ctx context.Context, cq *models.CallbackQuery) {
 		return
 	}
 	_, err = a.bot.SendPhoto(ctx, &tgbot.SendPhotoParams{
-		ChatID:  msg.Chat.ID,
-		Photo:   &models.InputFileUpload{Filename: c.Code + ".png", Data: bytes.NewReader(png)},
-		Caption: title + "\nИтог: " + order.Rub(last) + "\n\n" + c.Note,
+		ChatID:      msg.Chat.ID,
+		Photo:       &models.InputFileUpload{Filename: c.Code + ".png", Data: bytes.NewReader(png)},
+		Caption:     title + "\nИтог: " + order.Rub(last) + "\n\n" + c.Note,
+		ReplyMarkup: a.menuMarkup(msg.Chat.ID, nil),
 	})
 	if err != nil {
 		slog.Error("send chart", "err", err)
