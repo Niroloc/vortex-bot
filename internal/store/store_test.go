@@ -761,3 +761,12 @@ func TestMarketingRnD(t *testing.T) {
 		t.Fatalf("cashflow: %v", bal)
 	}
 }
+
+func TestItemsOf(t *testing.T) {
+	st, _ := testStore(t)
+	ctx := context.Background()
+	m, err := st.ItemsOf(ctx, []int{1, 99})
+	if err != nil || len(m) != 1 || len(m[1]) != 1 || m[1][0].Product != "INTRO RED" || m[1][0].Batch != "INTRO" || m[1][0].Qty != 2 {
+		t.Fatalf("%v %+v", err, m)
+	}
+}

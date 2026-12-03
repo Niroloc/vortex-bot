@@ -312,6 +312,25 @@ func (a *App) send(ctx context.Context, chatID int64, text string, markup models
 	return m
 }
 
+// sendHTML / editHTML — то же с разметкой HTML (<b>, <i>, <code>); пользовательский текст экранировать.
+func (a *App) sendHTML(ctx context.Context, chatID int64, text string, markup models.ReplyMarkup) *models.Message {
+	m, err := a.bot.SendMessage(ctx, &tgbot.SendMessageParams{ChatID: chatID, Text: text, ParseMode: models.ParseModeHTML,
+		ReplyMarkup: a.menuMarkup(chatID, markup)})
+	if err != nil {
+		slog.Error("send message", "err", err)
+	}
+	return m
+}
+
+func (a *App) editHTML(ctx context.Context, chatID int64, msgID int, text string, markup models.ReplyMarkup) {
+	_, err := a.bot.EditMessageText(ctx, &tgbot.EditMessageTextParams{
+		ChatID: chatID, MessageID: msgID, Text: text, ParseMode: models.ParseModeHTML, ReplyMarkup: markup,
+	})
+	if err != nil && !strings.Contains(err.Error(), "message is not modified") {
+		slog.Error("edit message", "err", err)
+	}
+}
+
 func (a *App) edit(ctx context.Context, chatID int64, msgID int, text string, markup models.ReplyMarkup) {
 	_, err := a.bot.EditMessageText(ctx, &tgbot.EditMessageTextParams{
 		ChatID: chatID, MessageID: msgID, Text: text, ReplyMarkup: markup,

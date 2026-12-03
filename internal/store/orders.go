@@ -199,3 +199,26 @@ func (s *Store) Rows(ctx context.Context, sql string, args ...any) ([][]any, err
 	}
 	return out, rows.Err()
 }
+
+// ItemsOf — позиции нескольких заказов: заказ → позиции в порядке добавления.
+func (s *Store) ItemsOf(ctx context.Context, orderIDs []int) (map[int][]OrderItem, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT oi.order_id, oi.lot_id, p.name, b.name, oi.qty
+		FROM order_items oi
+		JOIN lots l     ON l.id = oi.lot_id
+		JOIN products p ON p.id = l.product_id
+		JOIN batches b  ON b.id = l.batch_id
+		WHERE oi.order_id = ANY($1)
+		ORDER BY oi.order_id, oi.id`, orderIDs)
+	if err != nil {
+		return nil, err
+	}
+	out := map[int][]OrderItem{}
+	var orderID int
+	var it OrderItem
+	_, err = pgx.ForEachRow(rows, []any{&orderID, &it.LotID, &it.Product, &it.Batch, &it.Qty}, func() error {
+		out[orderID] = append(out[orderID], it)
+		return nil
+	})
+	return out, err
+}

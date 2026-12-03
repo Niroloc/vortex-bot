@@ -3,9 +3,12 @@ package tg
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/go-telegram/bot/models"
+
+	"github.com/Niroloc/vortex-bot/internal/store"
 )
 
 func TestPromptChain(t *testing.T) {
@@ -62,5 +65,23 @@ func TestMenuMarkup(t *testing.T) {
 	}
 	if a.menuMarkup(2, nil) != nil {
 		t.Fatal("no menu for strangers")
+	}
+}
+
+func TestOrderBlock(t *testing.T) {
+	n, name := 58, "Анна <Новикова>"
+	o := store.OrderSummary{ID: 3, Number: &n, Customer: &name, Status: "assembling", Delivery: "yandex", Amount: 2400,
+		Comment: "розовый & лого"}
+	items := []store.OrderItem{{Product: "STRAWBERRY", Batch: "ICE CREAM", Qty: 2}}
+	got := orderBlock(o, items)
+	want := "<b>№58 · Анна &lt;Новикова&gt;</b> — 2 400 ₽ · 📦 Собирается\nSTRAWBERRY · ICE CREAM × 2\n💬 розовый &amp; лого · 🚚 Яндекс\n"
+	if got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+	for range 5 {
+		items = append(items, items[0])
+	}
+	if got := orderBlock(o, items); !strings.Contains(got, "… ещё позиций: 2") {
+		t.Fatal(got)
 	}
 }

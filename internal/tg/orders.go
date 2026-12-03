@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"log/slog"
 	"math"
 	"strconv"
@@ -22,7 +23,14 @@ import (
 // «v:<id>:cancel|cancelref» (отмена; с возвратом — расход в ОДДС сегодня),
 // «v:<id>:del|delok», «v:<id>:track|comment», «v:<id>:edit|convert» — черновик правки / оформления предзаказа.
 
-const openOrdersLimit = 50
+const (
+	openOrdersLimit = 500
+	// ordersPerPage — блоков на страницу: сообщение Telegram — не больше 4096 символов.
+	ordersPerPage = 8
+	// в списке длинное сокращается — целиком оно в карточке заказа
+	blockItems      = 4
+	blockCommentLen = 80
+)
 
 func orderName(o store.OrderSummary) string {
 	name := "без номера"
@@ -55,39 +63,111 @@ func viewCb(text string, id int, cmd string) models.InlineKeyboardButton {
 	return models.InlineKeyboardButton{Text: text, CallbackData: data}
 }
 
-func (a *App) openOrders(ctx context.Context) (string, *models.InlineKeyboardMarkup) {
+// orderBlock — заказ в списке: заголовок, позиции, комментарий и доставка (HTML).
+func orderBlock(o store.OrderSummary, items []store.OrderItem) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "<b>%s</b> — %s · %s\n", html.EscapeString(orderName(o)), amountText(o), order.StatusLabel(o.Status))
+	for i, it := range items {
+		if i == blockItems && len(items) > blockItems+1 {
+			fmt.Fprintf(&b, "… ещё позиций: %d\n", len(items)-blockItems)
+			break
+		}
+		fmt.Fprintf(&b, "%s · %s × %d\n", html.EscapeString(it.Product), html.EscapeString(it.Batch), it.Qty)
+	}
+	tail := "🚚 " + order.DeliveryLabel(o.Delivery)
+	if c := []rune(o.Comment); len(c) > 0 {
+		if len(c) > blockCommentLen {
+			c = append(c[:blockCommentLen-1], '…')
+		}
+		tail = "💬 " + html.EscapeString(string(c)) + " · " + tail
+	}
+	b.WriteString(tail + "\n")
+	return b.String()
+}
+
+func orderButtonLabel(o store.OrderSummary) string {
+	if o.Number != nil {
+		return fmt.Sprintf("№%d", *o.Number)
+	}
+	return fmt.Sprintf("б/н %d", o.ID)
+}
+
+// openOrders — страница списка открытых заказов (HTML): блоки с позициями и комментарием,
+// под ними кнопки с номерами для открытия карточки.
+func (a *App) openOrders(ctx context.Context, page int) (string, *models.InlineKeyboardMarkup) {
 	search := []models.InlineKeyboardButton{switchButton("🔍 Найти заказ", pickOrder+" ")}
+	fail := func(text string) (string, *models.InlineKeyboardMarkup) {
+		return text, &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{search}}
+	}
 	orders, err := a.store.OpenOrders(ctx, order.OpenStatuses, openOrdersLimit)
 	if err != nil {
 		slog.Error("open orders", "err", err)
-		return "⚠️ Не удалось получить заказы", &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{search}}
+		return fail("⚠️ Не удалось получить заказы")
 	}
 	if len(orders) == 0 {
-		return "Открытых заказов нет 🎉", &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{search}}
+		return fail("Открытых заказов нет 🎉")
 	}
+	pages := (len(orders) + ordersPerPage - 1) / ordersPerPage
+	page = min(max(page, 0), pages-1)
+	shown := orders[page*ordersPerPage : min((page+1)*ordersPerPage, len(orders))]
+	ids := make([]int, len(shown))
+	for i, o := range shown {
+		ids[i] = o.ID
+	}
+	items, err := a.store.ItemsOf(ctx, ids)
+	if err != nil {
+		slog.Error("order items", "err", err)
+		return fail("⚠️ Не удалось получить заказы")
+	}
+
 	count := map[string]int{}
-	var rows [][]models.InlineKeyboardButton
 	for _, o := range orders {
 		count[o.Status]++
-		rows = append(rows, []models.InlineKeyboardButton{viewCb(
-			fmt.Sprintf("%s %s · %s", statusIcon(o.Status), orderName(o), amountText(o)), o.ID, "")})
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "📋 Открытые заказы: %d\n", len(orders))
+	fmt.Fprintf(&b, "📋 <b>Открытые заказы: %d</b>", len(orders))
+	if pages > 1 {
+		fmt.Fprintf(&b, " · стр. %d из %d", page+1, pages)
+	}
+	b.WriteString("\n")
+	var byStatus []string
 	for _, st := range order.OpenStatuses {
 		if count[st] > 0 {
-			fmt.Fprintf(&b, "%s: %d\n", order.StatusLabel(st), count[st])
+			byStatus = append(byStatus, fmt.Sprintf("%s %d", statusIcon(st), count[st]))
 		}
 	}
+	b.WriteString(strings.Join(byStatus, " · ") + "\n")
 	if len(orders) == openOrdersLimit {
-		fmt.Fprintf(&b, "\nПоказаны первые %d — остальные через поиск.\n", openOrdersLimit)
+		fmt.Fprintf(&b, "Показаны первые %d — остальные через поиск.\n", openOrdersLimit)
+	}
+
+	var rows [][]models.InlineKeyboardButton
+	var row []models.InlineKeyboardButton
+	for _, o := range shown {
+		b.WriteString("\n" + orderBlock(o, items[o.ID]))
+		if row = append(row, viewCb(orderButtonLabel(o), o.ID, "")); len(row) == 5 {
+			rows, row = append(rows, row), nil
+		}
+	}
+	if row != nil {
+		rows = append(rows, row)
+	}
+	var nav []models.InlineKeyboardButton
+	if page > 0 {
+		nav = append(nav, models.InlineKeyboardButton{Text: "◀ Назад", CallbackData: fmt.Sprintf("v:list:%d", page-1)})
+	}
+	if page < pages-1 {
+		nav = append(nav, models.InlineKeyboardButton{Text: "Вперёд ▶", CallbackData: fmt.Sprintf("v:list:%d", page+1)})
+	}
+	if nav != nil {
+		rows = append(rows, nav)
 	}
 	return b.String(), &models.InlineKeyboardMarkup{InlineKeyboard: append(rows, search)}
 }
 
 func (a *App) sendOpenOrders(ctx context.Context, chatID int64) {
-	text, kb := a.openOrders(ctx)
-	a.send(ctx, chatID, text, kb)
+	text, kb := a.openOrders(ctx, 0)
+	a.sendHTML(ctx, chatID, text, kb)
 }
 
 func orderCardText(o store.OrderDetail, notice string) string {
@@ -218,8 +298,12 @@ func (a *App) onViewCallback(ctx context.Context, s *session, cq *models.Callbac
 	chatID, msgID := msg.Chat.ID, msg.ID
 	parts := strings.SplitN(strings.TrimPrefix(cq.Data, "v:"), ":", 3)
 	if parts[0] == "list" {
-		text, kb := a.openOrders(ctx)
-		a.edit(ctx, chatID, msgID, text, kb)
+		page := 0
+		if len(parts) > 1 {
+			page, _ = strconv.Atoi(parts[1])
+		}
+		text, kb := a.openOrders(ctx, page)
+		a.editHTML(ctx, chatID, msgID, text, kb)
 		return
 	}
 	id, err := strconv.Atoi(parts[0])
@@ -246,8 +330,8 @@ func (a *App) onViewCallback(ctx context.Context, s *session, cq *models.Callbac
 			notice = "⚠️ Не удалось удалить заказ"
 			break
 		}
-		text, kb := a.openOrders(ctx)
-		a.edit(ctx, chatID, msgID, "🗑 Заказ удалён\n\n"+text, kb)
+		text, kb := a.openOrders(ctx, 0)
+		a.editHTML(ctx, chatID, msgID, "🗑 Заказ удалён\n\n"+text, kb)
 		return
 	case "cancelref":
 		if err := a.store.CancelOrder(ctx, id, true, now); err != nil {
