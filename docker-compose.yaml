@@ -19,10 +19,12 @@ services:
       -c max_parallel_workers_per_gather=0
     volumes:
       - db_data:/var/lib/postgresql/data
-    # Наружу — только на localhost и не на 5432 (его занимает Postgres immich). Бот и pgweb ходят
-    # по сети compose на db:5432, им проброс не нужен; он для импорта и клиентов с самой машины.
+    # Наружу — на localhost и домашнюю сеть (адрес мини-ПК), не на 5432 (его занимает Postgres immich).
+    # Бот и pgweb ходят по сети compose на db:5432, им проброс не нужен; он для импорта и клиентов.
+    # На другой машине адрес 192.168.10.107 нужно поменять или убрать строку, иначе compose не стартует.
     ports:
       - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
+      - "192.168.10.107:${POSTGRES_HOST_PORT:-5433}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U vortex -d vortex"]
       interval: 5s
