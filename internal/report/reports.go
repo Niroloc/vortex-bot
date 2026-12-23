@@ -54,7 +54,7 @@ var All = []Report{
 				Name: "ОПиУ по месяцам",
 				SQL: `SELECT month, revenue::float8, cogs::float8, gross_profit::float8, gifts::float8,
 						stock_losses::float8, opex::float8, other_income::float8, operating_profit::float8,
-						marketing::float8, rnd::float8, net_profit::float8
+						marketing::float8, net_profit::float8
 					FROM v_pnl_monthly WHERE month >= date_trunc('month', $1::date) AND month < $2
 					ORDER BY month`,
 				Columns: []Column{
@@ -68,11 +68,10 @@ var All = []Report{
 					{Title: "Прочие доходы", Format: Money, Sum: true},
 					{Title: "Операционная прибыль", Format: Money, Sum: true, Width: 20},
 					{Title: "Маркетинг", Format: Money, Sum: true},
-					{Title: "R&D", Format: Money, Sum: true},
-					{Title: "Прибыль после разовых", Format: Money, Sum: true, Width: 21},
+					{Title: "Прибыль после маркетинга", Format: Money, Sum: true, Width: 24},
 				},
-				Note: "Операционная прибыль — регулярная деятельность; маркетинг и R&D — разовые траты ниже неё. " +
-					"Всё до амортизации: вложения (пресс-форма и пр.) в ОПиУ не входят, см. лист «Вложения».",
+				Note: "Операционная прибыль — регулярная деятельность; маркетинг — разовые траты ниже неё. " +
+					"Всё до амортизации: вложения (пресс-форма и пр.) и R&D в ОПиУ не входят, см. листы «Вложения» и «R&D».",
 			},
 			{
 				Name: "Прибыль по заказам",
@@ -95,7 +94,7 @@ var All = []Report{
 			{
 				Name: "Прибыль по дням",
 				SQL: `SELECT day, revenue::float8, cogs::float8, gifts::float8, stock_losses::float8, opex::float8,
-						other_income::float8, marketing::float8, rnd::float8, profit::float8,
+						other_income::float8, marketing::float8, profit::float8,
 						(sum(profit) OVER (ORDER BY day))::float8
 					FROM v_profit_daily WHERE day >= $1 AND day < $2
 					ORDER BY day`,
@@ -108,7 +107,6 @@ var All = []Report{
 					{Title: "Операционные расходы", Format: Money, Sum: true, Width: 20},
 					{Title: "Прочие доходы", Format: Money, Sum: true},
 					{Title: "Маркетинг", Format: Money, Sum: true},
-					{Title: "R&D", Format: Money, Sum: true},
 					{Title: "Прибыль дня", Format: Money, Sum: true},
 					{Title: "Накопленная", Format: Money},
 				},
@@ -124,6 +122,17 @@ var All = []Report{
 					{Title: "Сумма", Format: Money, Sum: true},
 				},
 				Note: "За всё время, независимо от периода отчёта.",
+			},
+			{
+				Name: "R&D", AllTime: true,
+				SQL: `SELECT tx_on, comment, (CASE direction WHEN 'out' THEN amount ELSE -amount END)::float8
+					FROM cash_tx WHERE activity = 'rnd' ORDER BY tx_on, id`,
+				Columns: []Column{
+					{Title: "Дата", Format: Date, Width: 12},
+					{Title: "Трата", Width: 34},
+					{Title: "Сумма", Format: Money, Sum: true},
+				},
+				Note: "За всё время, независимо от периода отчёта. Приход (возврат) — с минусом. В ОПиУ не входит.",
 			},
 		},
 	},
